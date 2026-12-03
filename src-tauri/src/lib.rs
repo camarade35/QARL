@@ -14,6 +14,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 mod kunos_lobby;
 mod server_slots;
 mod featured_timings;
+mod csp_seven_zip;
 
 // ⭐ Listes officielles des IDs de dossiers Kunos basées sur les captures
 const KUNOS_CARS: &[&str] = &[
@@ -5804,6 +5805,7 @@ fn delete_schedule_preset(documents_path: String, name: String) -> Result<(), St
 
 #[tauri::command]
 async fn install_csp_archive(
+    app_handle: tauri::AppHandle,
     ac_path: String,
     archive_path: String,
     on_event: tauri::ipc::Channel<serde_json::Value>
@@ -5815,6 +5817,7 @@ async fn install_csp_archive(
     // 1. Analyser l'archive pour trouver le préfixe (findAcRootInTemp)
     let mut entries_info = Vec::new();
     let mut min_prefix_len = usize::MAX;
+    let mut root_prefix = String::new();
 
     while let Some(entry) = archive.next_entry().map_err(|e| e.to_string())? {
         let name = entry.name().replace("\\", "/");
@@ -5825,13 +5828,17 @@ async fn install_csp_archive(
         for m in &markers {
             if let Some(idx) = name.find(m) {
                 let prefix = if idx == 0 { 0 } else { idx + 1 };
-                if prefix < min_prefix_len { min_prefix_len = prefix; }
+                if prefix < min_prefix_len {
+                    min_prefix_len = prefix;
+                    root_prefix = name[..prefix].to_string();
+                }
             }
         }
         
         // Si le fichier est exactement à la racine
         if name.starts_with("extension/") || name.starts_with("system/") || name.starts_with("content/weather/") || name.starts_with("apps/") || name.starts_with("dwrite.dll") {
             min_prefix_len = 0;
+            root_prefix.clear();
         }
     }
 
@@ -5848,6 +5855,18 @@ async fn install_csp_archive(
 
     let _ = on_event.send(serde_json::json!({ "type": "start", "total": total_files }));
 
+    let is_seven_zip = Path::new(&archive_path).extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"));
+    let extracted = if is_seven_zip {
+        let seven_zip_path = app_handle.path().resolve("resources/7z.exe", tauri::path::BaseDirectory::Resource)
+            .map_err(|e| format!("7z.exe introuvable dans les ressources : {e}"))?;
+        Some(csp_seven_zip::extract_archive(&seven_zip_path, Path::new(&archive_path), &entries_info, |percent| {
+            let _ = on_event.send(serde_json::json!({ "type": "progress", "percent": percent * 0.8, "current_file": "" }));
+        })?)
+    } else {
+        None
+    };
+
     let mut archive_2 = unarc_rs::unified::ArchiveFormat::open_path(&archive_path)
         .map_err(|e| format!("Erreur réouverture archive: {}", e))?;
 
@@ -5861,7 +5880,12 @@ async fn install_csp_archive(
         }
 
         // On retire le préfixe s'il y en a un
-        let clean_name = if entry_name.len() > strip_len {
+        let clean_name = if is_seven_zip {
+            match csp_seven_zip::relative_name(&entry_name, &root_prefix) {
+                Some(name) => name,
+                None => continue,
+            }
+        } else if entry_name.len() > strip_len {
             &entry_name[strip_len..]
         } else {
             continue;
@@ -5877,17 +5901,30 @@ async fn install_csp_archive(
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out_file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            archive_2.read_to(&entry, &mut out_file).map_err(|e| e.to_string())?;
+            if let Some(ref temp) = extracted {
+                let source = csp_seven_zip::extracted_file(temp.path(), &entry_name)?;
+                std::fs::copy(source, &out_path).map_err(|e| format!("Copie de {clean_name} impossible : {e}"))?;
+            } else {
+                let mut out_file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                archive_2.read_to(&entry, &mut out_file).map_err(|e| e.to_string())?;
+            }
         }
 
         extracted_count += 1.0;
-        let percent = (extracted_count / total_files) * 100.0;
+        let percent = if is_seven_zip {
+            80.0 + (extracted_count / total_files) * 20.0
+        } else {
+            (extracted_count / total_files) * 100.0
+        };
         let _ = on_event.send(serde_json::json!({
             "type": "progress",
             "percent": percent,
             "current_file": clean_name
         }));
+    }
+
+    if is_seven_zip {
+        let _ = on_event.send(serde_json::json!({ "type": "progress", "percent": 100.0, "current_file": "" }));
     }
 
     // ⭐ Activer les apps Python de Sol si c'est Sol qui a été installé

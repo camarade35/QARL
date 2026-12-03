@@ -24,6 +24,7 @@ C'est un outil pour la communauté, pour qu'on puisse tous continuer à profiter
 
 ### Ce qu'il contient
 *   **Un assistant de configuration** pour tout installer en 2 minutes (CSP/Pure inclus).
+    Pour les archives `.7z`, un espace temporaire suffisant pour les fichiers décompressés est nécessaire.
 *   **Un cache Rust** pour un chargement instantané.
 *   **Un gestionnaire de mods** simple (glisser-déposer).
 *   **Un catalogue d'applications Assetto Corsa** pour découvrir CrashFX, CMRT et Map Display.
@@ -87,6 +88,7 @@ It's a tool for the community, so we can all keep enjoying this incredible game.
 
 ### What's inside
 *   **A setup wizard** to install everything in 2 minutes (CSP/Pure included).
+    For `.7z` archives, enough temporary disk space is required for the extracted files.
 *   **A Rust cache** for instant loading.
 *   **A simple mod manager** (drag & drop).
 *   **An Assetto Corsa app catalog** featuring CrashFX, CMRT, and Map Display.
