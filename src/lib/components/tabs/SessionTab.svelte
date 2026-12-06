@@ -1,12 +1,290 @@
 <script lang="ts">
   import { appState, saveSession } from '$lib/stores/appState.svelte.js';
   import { onMount } from 'svelte';
-  import { invoke, convertFileSrc } from '@tauri-apps/api/core';
+  import { invoke, convertFileSrc, Channel } from '@tauri-apps/api/core';
   import { getWeatherIcon, translateWeatherName } from '$lib/utils/weatherUtils.js';
   import { generateGrid } from '$lib/utils/sessionGenerator.js';
+  import { confirmCspModeLaunch } from '$lib/utils/cspModeLaunch.js';
+  import { installCspTraffic } from '$lib/utils/cspTrafficInstall.js';
+  import { cspModeCarRule, cspModeText } from '$lib/utils/cspModeText.js';
+  import { isSliderValueValid, trafficSettingSlider } from '$lib/utils/cspModeRules.js';
   import { t, locale } from 'svelte-i18n';
   import { alert, confirm } from '$lib/stores/dialog.svelte';
+  import { openUrl } from '@tauri-apps/plugin-opener';
 
+  type ModeSetting = { section: string; key: string; label: string; hint: string; value: string; default_value: string };
+  type TrafficStatus = { state: 'active' | 'disabled' | 'missing' | 'incomplete'; data_present: boolean };
+  type TrafficProgress = { phase: 'preparing' | 'downloading' | 'extracting' | 'installing'; current: number; total: number | null };
+  type TrafficInstallResult = { installed: number; preserved: number };
+  let modeSettings = $state<ModeSetting[]>([]);
+  let trafficStatus = $state<TrafficStatus | null>(null);
+  let cspError = $state('');
+  let cspScanError = $state('');
+  let driverHelpDialog = $state<HTMLDialogElement>(undefined!);
+  let driverHelpError = $state('');
+  let trafficHelpDialog = $state<HTMLDialogElement>(undefined!);
+  let trafficHelpError = $state('');
+  let trafficBusy = $state(false);
+  let trafficProgress = $state<TrafficProgress | null>(null);
+  let trafficInstallResult = $state<TrafficInstallResult | null>(null);
+  let trafficCarBusy = $state(false);
+  let trafficCarsOpen = $state(false);
+  let trafficCars = $state<string[]>([]);
+  let trafficCarsError = $state('');
+  let trafficCarsSearch = $state('');
+  let filteredTrafficCars = $derived(trafficCars.filter(id => {
+    const name = appState.cars.find(car => car.id === id)?.name || id;
+    const search = trafficCarsSearch.trim().toLocaleLowerCase();
+    return id.toLocaleLowerCase().includes(search) || name.toLocaleLowerCase().includes(search);
+  }));
+  let rangeDrafts = $state<Record<string, string>>({});
+  let selectedMode = $derived(appState.cspModes.find(mode => `CSP:${mode.id}` === appState.session.type));
+  let visibleModeSettings = $derived(modeSettings.filter(setting =>
+    !(selectedMode?.id === 'revenant' && setting.section === 'SETTINGS' && setting.key === 'START_FROM')
+  ));
+
+  $effect(() => {
+    const acPath = appState.acPath;
+    if (!acPath) {
+      appState.cspModes = [];
+      return;
+    }
+    let active = true;
+    invoke<{ modes: typeof appState.cspModes; errors: string[] }>('list_csp_modes', { acPath }).then(result => {
+      if (active) { appState.cspModes = result.modes.filter(mode => mode.id !== 'p2p-1v1'); cspScanError = result.errors.join('\n'); }
+    }).catch(error => {
+      if (active) { appState.cspModes = []; cspScanError = String(error); }
+    });
+    return () => { active = false; };
+  });
+
+  $effect(() => {
+    const mode = selectedMode;
+    const acPath = appState.acPath;
+    const documentsPath = appState.documentsPath;
+    modeSettings = [];
+    rangeDrafts = {};
+    trafficStatus = null;
+    if (!mode || !acPath || !documentsPath) return;
+    let active = true;
+    invoke<ModeSetting[]>('read_csp_mode_settings', { acPath, documentsPath, id: mode.id }).then(settings => {
+      if (active) modeSettings = settings;
+    }).catch(error => { if (active) cspError = String(error); });
+    if (mode.id === 'traffic') {
+      invoke<TrafficStatus>('csp_traffic_tool_status', { acPath }).then(status => {
+        if (active) trafficStatus = status;
+      }).catch(error => { if (active) cspError = String(error); });
+    }
+    return () => { active = false; };
+  });
+
+  async function saveModeSetting(setting: ModeSetting, value: string, element: HTMLInputElement | HTMLSelectElement) {
+    if (!selectedMode) return;
+    element.disabled = true;
+    try {
+      await invoke('write_csp_mode_setting', {
+        acPath: appState.acPath, documentsPath: appState.documentsPath,
+        id: selectedMode.id, section: setting.section, key: setting.key, value
+      });
+      setting.value = value;
+      if (element instanceof HTMLInputElement && element.type === 'range') rangeDrafts[setting.key] = value;
+      cspError = '';
+    } catch (error) {
+      element.value = setting.value;
+      if (element instanceof HTMLInputElement && element.type === 'range') rangeDrafts[setting.key] = setting.value;
+      cspError = String(error);
+    } finally {
+      element.disabled = false;
+    }
+  }
+
+  async function openTrafficHelpLink(url: string) {
+    try {
+      await openUrl(url);
+      trafficHelpError = '';
+    } catch (error) {
+      trafficHelpError = String(error);
+    }
+  }
+
+  async function showTrafficHelp() {
+    trafficHelpError = '';
+    trafficInstallResult = null;
+    trafficHelpDialog.showModal();
+    trafficStatus = null;
+    try {
+      trafficStatus = await invoke<TrafficStatus>('csp_traffic_tool_status', { acPath: appState.acPath });
+    } catch (error) {
+      trafficHelpError = String(error);
+    }
+  }
+
+  async function installTraffic() {
+    trafficBusy = true;
+    trafficHelpError = '';
+    trafficInstallResult = null;
+    trafficProgress = { phase: 'preparing', current: 0, total: null };
+    const acPath = appState.acPath;
+    const onEvent = new Channel<TrafficProgress>();
+    onEvent.onmessage = event => { trafficProgress = event; };
+    try {
+      trafficInstallResult = await installCspTraffic(acPath, onEvent);
+    } catch (error) {
+      trafficHelpError = String(error);
+    } finally {
+      try {
+        trafficStatus = await invoke<TrafficStatus>('csp_traffic_tool_status', { acPath });
+      } catch (error) {
+        trafficHelpError = [trafficHelpError, String(error)].filter(Boolean).join('\n');
+      }
+      trafficProgress = null;
+      trafficBusy = false;
+    }
+  }
+
+  async function refreshTrafficCars() {
+    try {
+      trafficCars = await invoke<string[]>('list_traffic_cars', { acPath: appState.acPath });
+      trafficCarsError = '';
+    } catch (error) {
+      trafficCars = [];
+      trafficCarsError = String(error);
+    }
+  }
+
+  async function showTrafficCars() {
+    trafficCarsOpen = !trafficCarsOpen;
+    if (trafficCarsOpen) await refreshTrafficCars();
+  }
+
+  function chooseTrafficCar() {
+    appState.modalContext = { onSelectCar: car => { void addCarToTraffic(car); } };
+    appState.modalType = 'traffic_car';
+    appState.modalData = null;
+    appState.modalOpen = true;
+  }
+
+  async function addCarToTraffic(car: { id: string; name: string }) {
+    if (trafficCarBusy) return;
+    const acPath = appState.acPath;
+    trafficCarBusy = true;
+    try {
+      const protectedModels = await invoke<string[]>('traffic_car_protected_models', { acPath, carId: car.id });
+      const warnings = [$t('session.csp.traffic_car_warning', { values: { car: car.name } })];
+      if (protectedModels.length) {
+        warnings.push($t('session.csp.traffic_car_protected', { values: { files: protectedModels.join(', ') } }));
+      }
+      if (!await confirm(warnings.join('\n\n'),
+        $t('session.csp.traffic_car_title'), 'warning', $t('session.csp.continue'), $t('common.cancel'))) return;
+      const existing = await invoke<string[]>('traffic_car_existing', { acPath, carId: car.id });
+      if (existing.length && !await confirm($t('session.csp.traffic_car_replace', { values: { files: existing.join('\n') } }),
+        $t('session.csp.traffic_car_title'), 'warning', $t('session.csp.traffic_car_replace_button'), $t('common.cancel'))) return;
+      const result = await invoke<{ defaults: Array<{ file: string; section: string; key: string; fallback: number }> }>('add_car_to_csp_traffic', {
+        acPath, carId: car.id, approvedExisting: existing
+      });
+      await refreshTrafficCars();
+      await alert([
+        $t('session.csp.traffic_car_added', { values: { car: car.name } }),
+        $t('session.csp.traffic_car_test'),
+        ...result.defaults.map(value => $t('session.csp.traffic_car_default', { values: value }))
+      ].join('\n\n'),
+        $t('session.csp.traffic_car_title'), 'info');
+    } catch (error) {
+      await alert(String(error), $t('common.error'), 'error');
+    } finally {
+      trafficCarBusy = false;
+    }
+  }
+
+  async function removeTrafficCar(id: string) {
+    if (trafficCarBusy) return;
+    trafficCarBusy = true;
+    const acPath = appState.acPath;
+    try {
+      const existing = await invoke<string[]>('traffic_car_existing', { acPath, carId: id });
+      const name = appState.cars.find(car => car.id === id)?.name || id;
+      if (!await confirm($t('session.csp.traffic_car_remove_confirm', { values: { car: name, files: existing.join('\n') } }),
+        $t('session.csp.traffic_car_manage'), 'warning', $t('session.csp.traffic_car_remove'), $t('common.cancel'))) return;
+      await invoke('remove_traffic_car', { acPath, carId: id, approvedExisting: existing });
+      await refreshTrafficCars();
+    } catch (error) {
+      await alert(String(error), $t('common.error'), 'error');
+    } finally {
+      trafficCarBusy = false;
+    }
+  }
+
+  async function openTrafficData() {
+    try {
+      await invoke('open_folder', { acPath: appState.acPath, documentsPath: appState.documentsPath, folderType: 'traffic_data', folderId: '' });
+    } catch (error) {
+      await alert(String(error), $t('common.error'), 'error');
+    }
+  }
+
+  async function openDriverHelpLink(url: string) {
+    try {
+      await openUrl(url);
+      driverHelpError = '';
+    } catch (error) {
+      driverHelpError = String(error);
+    }
+  }
+
+  async function showDriftHelp() {
+    try {
+      const tracks = await invoke<Array<{ id: string; installed: boolean }>>('list_drift_challenge_tracks', {
+        acPath: appState.acPath
+      });
+      const trackName = (id: string) => appState.tracks.find(track => track.id === id)?.name || id;
+      const installed = tracks.filter(track => track.installed).map(track => trackName(track.id));
+      const lines = [
+        $t('session.csp.drift_help.summary'),
+        $t('session.csp.drift_help.scoring'),
+        $t('session.csp.drift_help.controls'),
+        $t('session.csp.drift_help.settings'),
+        $t('session.csp.drift_help.compatibility'),
+        `${$t('session.csp.drift_help.installed')}: ${installed.length ? installed.join(', ') : $t('session.csp.drift_help.none')}`,
+        $t('session.csp.drift_help.editor')
+      ];
+      await alert(lines.join('\n\n'), $t('session.csp.drift_help.title'), 'info');
+    } catch (error) {
+      await alert(String(error), $t('common.error'), 'error');
+    }
+  }
+
+  async function showOvertakeHelp() {
+    await alert([
+      $t('session.csp.overtake_flood'),
+      $t('session.csp.overtake_help.slots'),
+      $t('session.csp.overtake_help.traffic'),
+      $t('session.csp.overtake_help.freeroam')
+    ].join('\n\n'), $t('session.csp.overtake_help.title'), 'info');
+  }
+
+  async function showRevenantHelp() {
+    await alert([
+      $t('session.csp.revenant_help.opponent'),
+      $t('session.csp.revenant_help.controls'),
+      $t('session.csp.revenant_help.recording')
+    ].join('\n\n'), $t('session.csp.revenant_help.title'), 'info');
+  }
+
+  async function showRallyHelp() {
+    await alert([
+      $t('session.csp.rally_help.summary'),
+      $t('session.csp.rally_help.tracks'),
+      $t('session.csp.rally_help.copilot')
+    ].join('\n\n'), $t('session.csp.rally_help.title'), 'info');
+  }
+
+  async function showWalkingOutHelp() {
+    await alert([
+      $t('session.csp.walking_help.summary'),
+      $t('session.csp.walking_help.controls'),
+      $t('session.csp.walking_help.limitations')
+    ].join('\n\n'), $t('session.csp.walking_help.title'), 'info');
+  }
   // ⭐ Gestion de l'onglet actif
   let activeSubTab = $state('subtab-session');
 
@@ -105,16 +383,18 @@
     loadConfigFromHistory(h);
     
     // Génère la grille IA
-    const aiGrid = generateGrid(appState.selectedCar, appState.cars, appState.session);
-
     try {
+      const aiGrid = generateGrid(appState.selectedCar, appState.cars, appState.session, appState.cspModes);
+      const trackId = appState.selectedTrack.id;
+      const layoutId = appState.selectedTrackLayout?.id || "";
+      if (!await confirmCspModeLaunch(appState.session.type, appState.cspModes, appState.acPath, aiGrid.length, trackId, appState.selectedTrackLayout?.pitboxes, layoutId)) return;
       await invoke('launch_race', {
         acPath: appState.acPath,
         documentsPath: appState.documentsPath,
         carId: appState.selectedCar.id,
         skinId: appState.selectedCarSkin?.name || "",
-        trackId: appState.selectedTrack.id,
-        layoutId: appState.selectedTrackLayout?.id || "",
+        trackId,
+        layoutId,
         sessionData: appState.session,
         aiGrid: aiGrid
       });
@@ -249,9 +529,10 @@
 
   // ⭐ NOUVEAU : Calcul dynamique du nombre max d'adversaires (basé sur le layout)
   let maxOpponents = $derived(
-    appState.selectedTrackLayout?.pitboxes 
-      ? appState.selectedTrackLayout.pitboxes - 1 
-      : 99 // Fallback plus généreux si le moddeur n'a pas renseigné l'info
+    Math.min(
+      appState.selectedTrackLayout?.pitboxes ? appState.selectedTrackLayout.pitboxes - 1 : 99,
+      selectedMode?.id === 'revenant' ? 1 : 99
+    )
   );
 
   // ⭐ NOUVEAU : Si on change de circuit et que le nombre dépasse la limite, on le bride
@@ -292,11 +573,203 @@
           <option value="RACE_QUICK">{$t('session.types.race_quick')}</option>
           <option value="RACE_WEEKEND">{$t('session.types.race_weekend')}</option>
           <option value="HOTLAP">{$t('session.types.hotlap')}</option>
+          {#each appState.cspModes as mode (mode.id)}
+            <option value={`CSP:${mode.id}`}>{mode.name} (CSP)</option>
+          {/each}
+          {#if appState.session.type.startsWith('CSP:') && !selectedMode}
+            <option value={appState.session.type}>{appState.session.type.slice(4)} (CSP)</option>
+          {/if}
         </select>
       </div>
     </div>
 
-    {#if appState.session.type !== 'RACE_QUICK' && appState.session.type !== 'RACE_WEEKEND'}
+    {#if cspScanError || cspError}
+      <p role="alert" style="color: var(--danger); white-space: pre-wrap">{[cspScanError, cspError].filter(Boolean).join('\n')}</p>
+    {/if}
+    {#if selectedMode}
+      <p>{cspModeText(selectedMode.description, 'descriptions', $t)}</p>
+      {#if selectedMode.id === 'drift-challenge'}
+        <button type="button" class="filter-btn" onclick={showDriftHelp}>{$t('session.csp.drift_help.open')}</button>
+      {/if}
+      {#if selectedMode.id === 'overtake'}
+        <button type="button" class="filter-btn" onclick={showOvertakeHelp}>{$t('session.csp.overtake_help.open')}</button>
+      {/if}
+      {#if selectedMode.id === 'revenant'}
+        <button type="button" class="filter-btn" onclick={showRevenantHelp}>{$t('session.csp.revenant_help.open')}</button>
+      {/if}
+      {#if selectedMode.id === 'rally'}
+        <button type="button" class="filter-btn" onclick={showRallyHelp}>{$t('session.csp.rally_help.open')}</button>
+      {/if}
+      {#if selectedMode.id === 'walking-out'}
+        <button type="button" class="filter-btn" onclick={showWalkingOutHelp}>{$t('session.csp.walking_help.open')}</button>
+      {/if}
+      {#if selectedMode.id === 'traffic'}
+        <button type="button" class="filter-btn" onclick={showTrafficHelp}>
+          {$t('session.csp.traffic_help.open')}
+        </button>
+        <div class="csp-category" class:collapsed={!trafficCarsOpen}>
+        <button type="button" class="csp-category-header traffic-cars-toggle" aria-expanded={trafficCarsOpen} aria-controls="traffic-cars-panel" onclick={showTrafficCars}>
+          <span class="csp-category-arrow" aria-hidden="true">▸</span>
+          <span class="csp-category-label">{$t('session.csp.traffic_car_manage')}</span>
+        </button>
+        <div id="traffic-cars-panel">
+        {#if trafficCarsOpen}
+          <section class="traffic-cars-panel">
+            <p>{$t('session.csp.traffic_car_folder_info')}</p>
+            <p>{$t('session.csp.traffic_help.car_colors')}</p>
+            <div class="traffic-cars-actions">
+              <button type="button" class="filter-btn" disabled={trafficCarBusy} onclick={chooseTrafficCar}>{$t('session.csp.traffic_car_choose')}</button>
+              <button type="button" class="filter-btn" onclick={openTrafficData}>{$t('session.csp.traffic_car_open_folder')}</button>
+              <button type="button" class="filter-btn" disabled={trafficCarBusy} onclick={refreshTrafficCars}>{$t('session.csp.traffic_car_refresh')}</button>
+            </div>
+            {#if trafficCarsError}
+              <p role="alert" style="color: var(--danger); white-space: pre-wrap">{$t('common.error')}: {trafficCarsError}</p>
+            {:else if trafficCars.length === 0}
+              <p>{$t('session.csp.traffic_car_empty')}</p>
+            {:else}
+              <input type="search" class="traffic-cars-search" bind:value={trafficCarsSearch} placeholder={$t('cars.search_placeholder')} aria-label={$t('cars.search_placeholder')} />
+              <ul class="traffic-cars-list">
+                {#each filteredTrafficCars as id (id)}
+                  {@const name = appState.cars.find(car => car.id === id)?.name || id}
+                  <li>
+                    <span class="traffic-car-name">{name}{#if name !== id} <small>({id})</small>{/if}</span>
+                    <button type="button" class="filter-btn" disabled={trafficCarBusy} aria-label={$t('session.csp.traffic_car_remove_label', { values: { car: name } })} onclick={() => removeTrafficCar(id)}>{$t('session.csp.traffic_car_remove')}</button>
+                  </li>
+                {:else}
+                  <li>{$t('cars.empty')}</li>
+                {/each}
+              </ul>
+            {/if}
+          </section>
+        {/if}
+        </div>
+        </div>
+        <dialog bind:this={trafficHelpDialog} class="qacrl-dialog driver-help-dialog" aria-labelledby="traffic-help-title"
+          oncancel={(event) => { if (trafficBusy) event.preventDefault(); }}>
+          <div class="qacrl-dialog-header">
+            <div class="qacrl-dialog-icon">ℹ️</div>
+            <div id="traffic-help-title" class="qacrl-dialog-title">{$t('session.csp.traffic_help.title')}</div>
+          </div>
+          <div class="qacrl-dialog-body driver-help-body">
+            <section class="traffic-help-section">
+              <h3>{$t('session.csp.traffic_help.track_title')}</h3>
+              <p>{$t('session.csp.traffic_help.track')}</p>
+              <p>{$t('session.csp.traffic_help.track_create')}</p>
+              <button type="button" class="filter-btn" onclick={() => openTrafficHelpLink('https://github.com/ac-custom-shaders-patch/acc-lua-internal/tree/main/included-tools/traffic')}>{$t('session.csp.traffic_help.docs_link')}</button>
+            </section>
+            <section class="traffic-help-section">
+              <h3>{$t('session.csp.traffic_help.tool_title')}</h3>
+              {#if trafficStatus}
+                {#if trafficStatus.state === 'disabled'}
+                  <p>{$t('session.csp.traffic_help.tool_disabled')}</p>
+                {:else if trafficStatus.state === 'incomplete'}
+                  <p>{$t('session.csp.traffic_incomplete')}</p>
+                {:else if trafficStatus.state === 'active'}
+                  <p>{$t(trafficStatus.data_present ? 'session.csp.traffic_help.tool_ready' : 'session.csp.traffic_help.tool_needs_data')}</p>
+                {:else}
+                  <p>{$t('session.csp.traffic_help.tool_missing')}</p>
+                {/if}
+                {#if trafficStatus.state === 'active' || trafficStatus.state === 'disabled'}
+                  <button type="button" class="filter-btn" disabled={trafficBusy} onclick={installTraffic}>{$t('session.csp.traffic_help.install')}</button>
+                {/if}
+              {/if}
+              {#if trafficProgress}
+                <div role="status" aria-live="polite">
+                  <p>{$t(`session.csp.traffic_help.${trafficProgress.phase}`)}</p>
+                  {#if trafficProgress.total}
+                    <progress value={trafficProgress.current} max={trafficProgress.total} aria-label={$t(`session.csp.traffic_help.${trafficProgress.phase}`)}></progress>
+                  {:else}
+                    <progress aria-label={$t(`session.csp.traffic_help.${trafficProgress.phase}`)}></progress>
+                  {/if}
+                </div>
+              {/if}
+              {#if trafficInstallResult}
+                <p role="status">{$t('session.csp.traffic_help.install_result', { values: trafficInstallResult })}</p>
+              {/if}
+            </section>
+            <section class="traffic-help-section">
+              <h3>{$t('session.csp.traffic_help.cars_title')}</h3>
+              <p>{$t('session.csp.traffic_help.cars_description')}</p>
+              <p>{$t('session.csp.traffic_help.car_colors')}</p>
+            </section>
+            {#if trafficHelpError}
+              <p role="alert" style="color: var(--danger); white-space: pre-wrap">{$t('common.error')}: {trafficHelpError}</p>
+            {/if}
+          </div>
+          <div class="qacrl-dialog-footer">
+            <button type="button" class="filter-btn qacrl-dialog-btn-ok" disabled={trafficBusy} onclick={() => trafficHelpDialog.close()}>{$t('dialog.ok')}</button>
+          </div>
+        </dialog>
+      {/if}
+      {#if selectedMode.id === 'driver-interview'}
+        <button type="button" class="filter-btn" onclick={() => { driverHelpError = ''; driverHelpDialog.showModal(); }}>
+          {$t('session.csp.driver_help_open')}
+        </button>
+        <dialog bind:this={driverHelpDialog} class="qacrl-dialog driver-help-dialog" aria-labelledby="driver-help-title">
+          <div class="qacrl-dialog-header">
+            <div class="qacrl-dialog-icon">ℹ️</div>
+            <div id="driver-help-title" class="qacrl-dialog-title">{$t('session.csp.driver_help_title')}</div>
+          </div>
+          <div class="qacrl-dialog-body driver-help-body">
+            {#if selectedMode.allowed_tracks}
+              <p>{$t('session.csp.track_rule')}: {cspModeText(selectedMode.allowed_tracks, 'constraints', $t)}</p>
+            {/if}
+            {#if selectedMode.allowed_cars}
+              <p>{cspModeCarRule(selectedMode, $t)}</p>
+            {/if}
+            <button type="button" class="filter-btn" onclick={() => openDriverHelpLink('https://www.overtake.gg/downloads/driver-the-interview.38965/')}>{$t('session.csp.driver_track_link')}</button>
+            <button type="button" class="filter-btn" onclick={() => openDriverHelpLink('https://assettocorsamods.net/resources/the-parking-interview.58/')}>{$t('session.csp.driver_parking_link')}</button>
+            <button type="button" class="filter-btn" onclick={() => openDriverHelpLink('https://www.assettoworld.com/car/buick-gsx-1')}>{$t('session.csp.driver_car_link')}</button>
+            {#if driverHelpError}
+              <p role="alert" style="color: var(--danger); white-space: pre-wrap">{$t('common.error')}: {driverHelpError}</p>
+            {/if}
+          </div>
+          <div class="qacrl-dialog-footer">
+            <button type="button" class="filter-btn qacrl-dialog-btn-ok" onclick={() => driverHelpDialog.close()}>{$t('dialog.ok')}</button>
+          </div>
+        </dialog>
+      {/if}
+      {#if selectedMode.id !== 'driver-interview' && selectedMode.id !== 'traffic' && selectedMode.id !== 'rally' && !(selectedMode.id === 'overtake' && selectedMode.allowed_tracks === 'pits>1') && selectedMode.allowed_tracks}
+        <p>{$t('session.csp.track_rule')}: {cspModeText(selectedMode.allowed_tracks, 'constraints', $t)}</p>
+      {/if}
+      {#if selectedMode.id !== 'driver-interview' && selectedMode.allowed_cars}
+        <p>{cspModeCarRule(selectedMode, $t)}</p>
+      {/if}
+      {#if visibleModeSettings.length}
+        <div class="group-title">{$t('session.csp.settings')}</div>
+        {#each visibleModeSettings as setting (`${setting.section}:${setting.key}`)}
+          {@const slider = trafficSettingSlider(selectedMode.id, setting.section, setting.key)}
+          <div class="row">
+            <div class="field">
+              <label for={`csp-${setting.section}-${setting.key}`}>{cspModeText(setting.label, 'labels', $t)}</label>
+              {#if slider}
+                <output for={`csp-${setting.section}-${setting.key}`}>{rangeDrafts[setting.key] ?? setting.value}</output>
+                <input type="range" class="ini-range" id={`csp-${setting.section}-${setting.key}`}
+                  min={slider.min} max={slider.max} step={slider.step} value={rangeDrafts[setting.key] ?? setting.value}
+                  oninput={(event) => { rangeDrafts[setting.key] = event.currentTarget.value; }}
+                  onchange={(event) => saveModeSetting(setting, event.currentTarget.value, event.currentTarget)} />
+                {#if !isSliderValueValid(rangeDrafts[setting.key] ?? setting.value, slider)}
+                  <span role="alert" style="font-size: 0.75rem; color: var(--danger)">{$t('session.csp.traffic_help.value_outside_range')}</span>
+                {/if}
+              {:else if setting.hint.toLowerCase() === '1 or 0'}
+                <select id={`csp-${setting.section}-${setting.key}`} value={setting.value}
+                  onchange={(event) => saveModeSetting(setting, event.currentTarget.value, event.currentTarget)}>
+                  <option value="1">{$t('common.yes')}</option>
+                  <option value="0">{$t('common.no')}</option>
+                </select>
+              {:else}
+                <input id={`csp-${setting.section}-${setting.key}`} value={setting.value}
+                  onchange={(event) => saveModeSetting(setting, event.currentTarget.value, event.currentTarget)} />
+              {/if}
+              {#if setting.hint && setting.hint.toLowerCase() !== '1 or 0'}<span style="font-size: 0.75rem; color: var(--text-tertiary)">{cspModeText(setting.hint, 'hints', $t)}</span>{/if}
+            </div>
+
+          </div>
+        {/each}
+      {/if}
+    {/if}
+
+    {#if appState.session.type !== 'RACE_QUICK' && appState.session.type !== 'RACE_WEEKEND' && selectedMode?.base_mode !== 'RACE'}
       <div class="row">
         <div class="field">
           <label for="qarl-session-duration">{$t('session.session.duration_label')}</label>
@@ -305,7 +778,7 @@
       </div>
     {/if}
 
-    {#if appState.session.type === 'RACE_QUICK' || appState.session.type === 'RACE_WEEKEND'}
+    {#if appState.session.type === 'RACE_QUICK' || appState.session.type === 'RACE_WEEKEND' || selectedMode?.base_mode === 'RACE'}
       <div class="row">
         <!-- ⭐ On cache les essais/qualifs si c'est une course rapide -->
         {#if appState.session.type === 'RACE_WEEKEND'}
@@ -326,6 +799,74 @@
     {/if}
   </div>
 </div>
+
+<style>
+  .driver-help-dialog:not([open]) {
+    display: none;
+  }
+  .driver-help-dialog {
+    margin: auto;
+  }
+  .driver-help-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(6px);
+  }
+  .driver-help-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .traffic-help-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .traffic-help-section h3, .traffic-help-section p {
+    margin: 0;
+  }
+  .traffic-help-section progress {
+    width: 100%;
+    accent-color: var(--accent);
+  }
+  .traffic-cars-panel {
+    margin-top: 12px;
+  }
+  .traffic-cars-toggle {
+    width: 100%;
+    background: none;
+    border: 0;
+    text-align: left;
+  }
+  .traffic-cars-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .traffic-cars-list {
+    max-height: 260px;
+    overflow-y: auto;
+    list-style: none;
+    padding: 0;
+    max-width: 700px;
+  }
+  .traffic-cars-list li {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .traffic-car-name {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .traffic-cars-search {
+    display: block;
+    margin-top: 12px;
+    width: min(100%, 400px);
+  }
+</style>
 
 <!-- ⭐ SOUS-ONGLET 2 : COURSE & IA -->
 <div class="subtab-content" class:active={activeSubTab === 'subtab-race-ia'}>
@@ -351,7 +892,13 @@
             }}
           />
           <span style="font-size: 0.7rem; color: var(--text-tertiary); margin-top: 4px;">
-            Max : {maxOpponents} (limite du circuit)
+            {#if selectedMode?.id === 'revenant'}
+              {$t('session.csp.revenant_opponent_limit', { values: { max: maxOpponents } })}
+            {:else if selectedMode?.id === 'overtake' && !appState.selectedTrackLayout?.pitboxes}
+              {$t('session.csp.overtake_unknown_limit', { values: { max: maxOpponents } })}
+            {:else}
+              Max : {maxOpponents} (limite du circuit)
+            {/if}
           </span>
         </div>
       {/if}
@@ -399,6 +946,9 @@
           <div style="font-size: 0.8rem; color: var(--text-tertiary);">
             {$t('session.race_ia.custom_grid_total', { values: { total: appState.session.customGrid.reduce((acc: number, row: any) => acc + (parseInt(row.quantity) || 0), 0), max: maxOpponents } })}
           </div>
+          {#if selectedMode?.id === 'revenant' && appState.session.customGrid.reduce((acc: number, row: any) => acc + (parseInt(row.quantity) || 0), 0) > 1}
+            <p role="alert" style="color: var(--danger)">{$t('session.csp.revenant_grid_exceeded')}</p>
+          {/if}
         </div>
         
         {#if appState.session.customGrid.length === 0}
@@ -451,7 +1001,11 @@
 
                <input type="text" bind:value={row.driverName} placeholder={$t('session.race_ia.custom_grid_driver_placeholder')} style="flex: 1; min-width: 100px; height: 56px; padding: 0 10px; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--r-sm);" />
 
-                <input type="number" bind:value={row.quantity} min="1" style="width: 60px; height: 56px; text-align: center; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--r-sm);" title="Quantité" />
+                <input type="number" bind:value={row.quantity} min="1" max={selectedMode?.id === 'revenant' ? 1 : undefined}
+                  onchange={(event) => {
+                    if (selectedMode?.id === 'revenant' && Number(event.currentTarget.value) > 1) row.quantity = 1;
+                  }}
+                  style="width: 60px; height: 56px; text-align: center; background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--r-sm);" title="Quantité" />
 
                 <button class="filter-btn" onclick={() => { appState.session.customGrid.splice(i, 1); }} style="height: 56px; padding: 0 16px; color: var(--danger); border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--bg-elevated);">✖</button>
               </div>
@@ -461,6 +1015,7 @@
         
         <button 
           class="filter-btn" 
+          disabled={selectedMode?.id === 'revenant' && appState.session.customGrid.length >= 1}
           onclick={() => { appState.session.customGrid.push({ carId: '', skinId: '', driverName: '', quantity: 1 }); }} 
           style="margin-top: 15px; width: 100%; background-color: var(--accent); color: white; border-color: var(--accent);"
         >
@@ -805,7 +1360,7 @@
                 </div>
                 <div style="font-size: 0.75rem; color: var(--text-secondary); display: flex; align-items: center; gap: 10px;">
                   <span>📅 {formatDate(h.date)}</span>
-                  <span>{(h.session_data.type === 'RACE_QUICK' || h.session_data.type === 'RACE_WEEKEND') ? $t('session.history.race_laps', { values: { count: h.session_data.laps } }) : $t(`session.types.${h.session_data.type.toLowerCase()}`)}</span>
+                  <span>{h.session_data.type.startsWith('CSP:') ? (appState.cspModes.find(mode => `CSP:${mode.id}` === h.session_data.type)?.name || h.session_data.type.slice(4)) : (h.session_data.type === 'RACE_QUICK' || h.session_data.type === 'RACE_WEEKEND') ? $t('session.history.race_laps', { values: { count: h.session_data.laps } }) : $t(`session.types.${h.session_data.type.toLowerCase()}`)}</span>
                   <span>{$t('session.history.ai_count', { values: { count: h.session_data.opponentsCount } })}</span>
                   <span>🕒 {String(h.session_data.weather.startHour).padStart(2, '0')}:{String(h.session_data.weather.startMinute).padStart(2, '0')}</span>
                   <span>{getWeatherIcon(h.weather_summary)} {translateWeatherName(h.weather_summary, h.weather_summary, $locale)}</span>

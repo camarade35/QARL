@@ -85,6 +85,13 @@
     closeModal();
   }
 
+  /** @param {GridCar} car */
+  function selectTrafficCar(car) {
+    const onSelect = appState.modalContext?.onSelectCar;
+    closeModal();
+    if (onSelect) onSelect(car);
+  }
+
   /** @param {string} tag */
   function toggleGridCarTag(tag) {
     gridCarTags = gridCarTags.includes(tag)
@@ -93,7 +100,7 @@
   }
 </script>
 
-{#if appState.modalOpen && (appState.modalData || appState.modalType === 'custom_grid_car')}
+{#if appState.modalOpen && (appState.modalData || appState.modalType === 'custom_grid_car' || appState.modalType === 'traffic_car')}
   <div class="modal visible" id="selection-modal">
     <div class="modal-content selection-modal-content">
       <div class="modal-header">
@@ -104,12 +111,14 @@
             {$t('selection.skin_title')} : {appState.modalData.name}
           {:else if appState.modalType === 'custom_grid_car'}
             {$t('session.race_ia.custom_grid_choose_car')}
+          {:else if appState.modalType === 'traffic_car'}
+            {$t('session.csp.traffic_car_choose')}
           {/if}
         </h3>
         <button class="modal-close" onclick={closeModal}>&times;</button>
       </div>
 
-      {#if appState.modalType === 'custom_grid_car'}
+      {#if appState.modalType === 'custom_grid_car' || appState.modalType === 'traffic_car'}
         <div class="custom-grid-car-picker">
           <div class="custom-grid-car-type-filters">
             <button type="button" class="filter-btn" class:active={gridCarType === 'all'} onclick={() => gridCarType = 'all'}>{$t('common.filter_all')}</button>
@@ -164,14 +173,21 @@
 
       <div
         class="modal-grid selection-modal-grid"
-        class:custom-grid-car-list={appState.modalType === 'custom_grid_car'}
+        class:custom-grid-car-list={appState.modalType === 'custom_grid_car' || appState.modalType === 'traffic_car'}
       >
-        {#if appState.modalType === 'custom_grid_car'}
+        {#if appState.modalType === 'custom_grid_car' || appState.modalType === 'traffic_car'}
           {#each filteredGridCars as car}
             <div 
               class="card custom-grid-car-card"
-              onclick={() => selectCarForCustomGrid(car)}
-              onkeydown={(event) => event.key === 'Enter' && selectCarForCustomGrid(car)}
+              onclick={() => appState.modalType === 'traffic_car' ? selectTrafficCar(car) : selectCarForCustomGrid(car)}
+              onkeydown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (appState.modalType === 'traffic_car') selectTrafficCar(car);
+                  else selectCarForCustomGrid(car);
+                }
+              }}
               role="button"
               tabindex="0"
             >

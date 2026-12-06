@@ -140,6 +140,7 @@ const savedSession = savedSessionRaw
 
 export const appState = $state({
   acPath: savedPath,
+  cspModes: /** @type {{ id: string, name: string, description: string, base_mode: string, start_type: string, penalties: number | null, ai_limit: number | null, ai_level: number | null, speed_limit: number | null, allowed_tracks: string, allowed_cars: string }[]} */ ([]),
   fontFamily: savedFont, // ⭐ NOUVEAU
   steamId: savedSteamId,
   driverName: savedDriverName,
@@ -158,7 +159,7 @@ export const appState = $state({
   modalOpen: false,
   modalType: /** @type {string | null} */ (null),
   modalData: /** @type {any} */ (null),
-  modalContext: /** @type {{ rowIndex?: number } | null} */ (null), // ⭐ NOUVEAU : pour cibler la ligne de la grille personnalisée
+  modalContext: /** @type {{ rowIndex?: number, onSelectCar?: (car: {id: string, name: string}) => void } | null} */ (null),
   favorites: /** @type {{ cars: string[], tracks: string[] }} */ (savedFavorites),
   used: /** @type {{ cars: Record<string, number>, tracks: Record<string, number> }} */ (savedUsed),
   carFilters: { type: 'all', search: '', tags: /** @type {string[]} */ ([]), power: '' },

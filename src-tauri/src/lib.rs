@@ -15,6 +15,8 @@ mod kunos_lobby;
 mod server_slots;
 mod featured_timings;
 mod csp_seven_zip;
+mod csp_modes;
+mod traffic_car;
 
 // ⭐ Listes officielles des IDs de dossiers Kunos basées sur les captures
 const KUNOS_CARS: &[&str] = &[
@@ -94,6 +96,37 @@ struct TrackInfo {
     flag_path: Option<String>, preview_path: Option<String>,
     outline_path: Option<String>, tags: Vec<String>, layouts: Vec<TrackLayoutInfo>, is_kunos: bool,
     // ⭐ pitboxes supprimé d'ici
+}
+
+#[derive(Serialize, serde::Deserialize)]
+struct TrackCache {
+    version: u8,
+    tracks: Vec<TrackInfo>,
+}
+
+const TRACK_CACHE_VERSION: u8 = 1;
+
+fn decode_track_metadata(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let chars: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&chars)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let chars: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&chars)
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        text.to_owned()
+    } else {
+        encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned()
+    }
+}
+
+fn read_track_metadata(path: &Path) -> std::io::Result<String> {
+    fs::read(path).map(|bytes| decode_track_metadata(&bytes))
+}
+
+fn read_track_cache(content: &str) -> Option<Vec<TrackInfo>> {
+    let cache: TrackCache = serde_json::from_str(content).ok()?;
+    (cache.version == TRACK_CACHE_VERSION).then_some(cache.tracks)
 }
 
 fn extract_json_string(content: &str, key: &str) -> Option<String> {
@@ -329,7 +362,7 @@ fn get_ac_tracks(app_handle: tauri::AppHandle, ac_path: String, force_refresh: O
 
     if cache_file.exists() {
         if let Ok(content) = fs::read_to_string(&cache_file) {
-            if let Ok(cached_tracks) = serde_json::from_str::<Vec<TrackInfo>>(&content) {
+            if let Some(cached_tracks) = read_track_cache(&content) {
                 // ⭐ On émet les événements un par un même depuis le cache pour le stream
                 for track in &cached_tracks {
                     let _ = app_handle.emit("track-found", track);
@@ -362,7 +395,7 @@ fn get_ac_tracks(app_handle: tauri::AppHandle, ac_path: String, force_refresh: O
             let mut fallback_tags: Vec<String> = Vec::new();
 
             if ui_json_path.exists() {
-                if let Ok(json_content) = fs::read_to_string(&ui_json_path) {
+                if let Ok(json_content) = read_track_metadata(&ui_json_path) {
                     let clean_json = json_content.trim_start_matches('\u{feff}');
                     
                     if let Some(n) = extract_json_string(clean_json, "name") {
@@ -414,18 +447,7 @@ fn get_ac_tracks(app_handle: tauri::AppHandle, ac_path: String, force_refresh: O
                                 if !layout_json.exists() { layout_json = ui_dir.join(&folder_name).join("ui").join("ui_track.json"); }
 
                                 if layout_json.exists() {
-                                    if let Ok(bytes) = fs::read(&layout_json) {
-                                        // ⭐ Gestion de TOUS les encodages (UTF-8, ANSI, UTF-16 LE/BE)
-                                        let json_str = if bytes.starts_with(&[0xFF, 0xFE]) {
-                                            let u16_slice: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                                            String::from_utf16_lossy(&u16_slice)
-                                        } else if bytes.starts_with(&[0xFE, 0xFF]) {
-                                            let u16_slice: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-                                            String::from_utf16_lossy(&u16_slice)
-                                        } else {
-                                            String::from_utf8_lossy(&bytes).to_string()
-                                        };
-
+                                    if let Ok(json_str) = read_track_metadata(&layout_json) {
                                         // ⭐ CORRECTION : On nettoie le BOM (Byte Order Mark) s'il est présent
                                         let clean_json_str = json_str.trim_start_matches('\u{feff}');
                                         
@@ -505,7 +527,7 @@ fn get_ac_tracks(app_handle: tauri::AppHandle, ac_path: String, force_refresh: O
     }
 
     tracks.sort_by(|a, b| a.name.cmp(&b.name));
-    if let Ok(json) = serde_json::to_string(&tracks) {
+    if let Ok(json) = serde_json::to_string(&TrackCache { version: TRACK_CACHE_VERSION, tracks: tracks.clone() }) {
         let _ = fs::write(&cache_file, json);
     }
     Ok(tracks)
@@ -1679,6 +1701,11 @@ fn launch_race(
 
     let race_ini_path = cfg_dir.join("race.ini");
 
+    let csp_mode = match session_data.session_type.strip_prefix("CSP:") {
+        Some(id) => Some(csp_modes::read_mode(Path::new(&ac_path), id)?),
+        None => None,
+    };
+
     let track_name = track_id.clone();
     let config_track = if layout_id.is_empty() 
         || layout_id == track_id 
@@ -1895,8 +1922,12 @@ fn launch_race(
     let custom_pos_str = session_data.customStartPos.unwrap_or(1).to_string();
     
     // ⭐ NOUVEAU : On utilise la vraie taille de la grille (ai_grid.len) au lieu de opponentsCount
-    let is_race_session = session_data.session_type == "RACE_QUICK" || session_data.session_type == "RACE_WEEKEND";
-    let real_opponents_count = if is_race_session { ai_grid.len() as i32 } else { 0 };
+    let is_race_session = session_data.session_type == "RACE_QUICK" || session_data.session_type == "RACE_WEEKEND"
+        || csp_mode.as_ref().is_some_and(|m| m.base_mode == "TRACK_DAY" || m.base_mode == "RACE");
+    let ai_count = if is_race_session {
+        csp_mode.as_ref().and_then(|m| m.ai_limit).unwrap_or(ai_grid.len()).min(ai_grid.len())
+    } else { 0 };
+    let real_opponents_count = ai_count as i32;
     let grid_offset = session_data.gridOffset.unwrap_or(0);
     
     // ⭐ On calcule le nombre total de voitures (Joueur + Adversaires + Écart)
@@ -1913,12 +1944,17 @@ fn launch_race(
     // ⭐ La vraie dernière position inclut l'écart
     let last_pos_str = (real_opponents_count + 1 + grid_offset).to_string();
 
-    let start_pos = match session_data.startingPositionMode.as_deref() {
+    let csp_start_pos = csp_mode.as_ref().and_then(|mode| mode.starting_position).map(|pos| pos.to_string());
+    let start_pos = if csp_mode.as_ref().is_some_and(|mode| mode.base_mode == "TRACK_DAY") {
+        "1"
+    } else if let Some(position) = &csp_start_pos {
+        position.as_str()
+    } else { match session_data.startingPositionMode.as_deref() {
         Some("FIRST") => "1", Some("SECOND") => "2", Some("THIRD") => "3",
         Some("CUSTOM") => custom_pos_str.as_str(), 
         Some("RANDOM") => random_pos_str.as_str(), 
         _ => last_pos_str.as_str(), // ⭐ Fini le -1
-    };
+    }};
 
     let assists = &session_data.assists;
     let get_bool = |key: &str| assists[key].as_bool().unwrap_or(false) as i32;
@@ -1936,7 +1972,7 @@ fn launch_race(
     let tyre_wear = get_int("tyreWear", 1);
     let slipstream = get_int("slipstream", 1);
     let tyre_blankets = get_bool("tyreBlankets");
-    let penalties = get_bool("penalties") as i32;
+    let penalties = csp_mode.as_ref().and_then(|m| m.penalties).unwrap_or(get_bool("penalties") as i32);
 
     // ⭐ NOUVEAU : Écriture du fichier assists.ini pour synchroniser les réglages globaux
     let assists_ini_content = format!(
@@ -1991,18 +2027,16 @@ SLIPSTREAM={slipstream}
     };
     
     // ⭐ Récupération des valeurs IA depuis l'interface
-    let ai_level = session_data.aiLevel.unwrap_or(90);
+    let ai_level = csp_mode.as_ref().and_then(|m| m.ai_level).unwrap_or(session_data.aiLevel.unwrap_or(90));
     let ai_aggression = session_data.aiAggression.unwrap_or(50);
 
     // ⭐ On détermine le type de session AVANT de compter les voitures
-    let session_type = session_data.session_type.as_str();
-    
     // ⭐ On n'ajoute les IA QUE si c'est une COURSE (rapide ou week-end)
-    let is_race = session_type == "RACE_QUICK" || session_type == "RACE_WEEKEND";
+    let is_race = is_race_session;
     
     let mut cars_ini = String::new();
     if is_race {
-        for (i, ai) in ai_grid.iter().enumerate() {
+        for (i, ai) in ai_grid.iter().take(ai_count).enumerate() {
             cars_ini.push_str(&format!(
                 "[CAR_{}]\nMODEL={}\nMODEL_CONFIG=\nSKIN={}\nDRIVER_NAME={}\nNATIONALITY=\nAI_LEVEL={}\n\n", 
                 i + 1, ai.id, ai.skin, ai.driver, ai_level // ⭐ Ajout de ai.skin
@@ -2011,20 +2045,31 @@ SLIPSTREAM={slipstream}
     }
 
     // ⭐ Si Practice ou Hotlap, on force 1 voiture (la nôtre)
-    let total_cars = if is_race { ai_grid.len() + 1 } else { 1 };
+    let total_cars = if is_race { ai_count + 1 } else { 1 };
     
     // ⭐ On force le nombre d'adversaires à 0 pour Practice et Hotlap
-    let final_opponents = if is_race { session_data.opponentsCount } else { 0 };
+    let final_opponents = if csp_mode.is_some() { ai_count as i32 } else if is_race { session_data.opponentsCount } else { 0 };
 
     // ⭐ On choisit le bon contrôleur
-    let weather_controller = if use_schedule { "base-schedule" } else { "pureCtrl" };
+    let weather_controller = if csp_mode.as_ref().and_then(|m| m.force_weather).is_some() {
+        "base"
+    } else if use_schedule { "base-schedule" } else { "pureCtrl" };
+    if let Some(weather) = csp_mode.as_ref().and_then(|m| m.force_weather) {
+        cm_weather = weather;
+    }
+    let forced_date = csp_mode.as_ref().and_then(|m| m.force_datetime)
+        .map(|date| format!("__CM_DATE={date}\n__CM_DATE_USE_TIME=1\n")).unwrap_or_default();
+    let (wind_min, wind_max, wind_degrees) = csp_mode.as_ref().and_then(|m| m.force_wind)
+        .map(|(direction, speed)| (speed, speed, direction)).unwrap_or((2.0, 40.0, -1.0));
 
     // ⭐ CONSTRUCTION DYNAMIQUE DES SESSIONS
     let mut sessions_str = String::new();
     let mut session_idx = 0;
     let session_type = session_data.session_type.as_str();
 
-        if session_type == "RACE_WEEKEND" || session_type == "RACE_QUICK" {
+    if let Some(mode) = &csp_mode {
+        sessions_str = csp_modes::session_ini(mode, session_data.sessionMinutes, session_data.laps, start_pos)?;
+    } else if session_type == "RACE_WEEKEND" || session_type == "RACE_QUICK" {
         // ⭐ Pour le week-end, on ajoute les essais et les qualifs si les temps sont > 0
         if session_type == "RACE_WEEKEND" {
             if session_data.practiceMinutes > 0 {
@@ -2060,8 +2105,10 @@ SLIPSTREAM={slipstream}
         ));
     }
 
-        let race_ini_content = format!(
-r#"[RACE]
+    let custom_mode_line = csp_mode.as_ref().map(|m| format!("__CM_CUSTOM_MODE={}\n", m.id)).unwrap_or_default();
+    let feature_header = csp_modes::feature_header(csp_mode.as_ref());
+    let race_ini_content = format!(
+r#"{feature_header}[RACE]
 TRACK={track}
 CONFIG_TRACK={config_track}
 CARS={total_cars}
@@ -2074,6 +2121,7 @@ PENALTIES={penalties}
 SUN_ANGLE={sun_azimuth:.2}
 TIME_MULT={time_mult}
 CLOUD_SPEED=0.200
+{custom_mode_line}
 
 [GHOST_CAR]
 RECORDING={ghost_car}
@@ -2092,6 +2140,7 @@ TIME_MULT={time_mult}
 CLOUD_SPEED=0.200
 __CM_WEATHER_CONTROLLER={weather_controller}
 __CM_WEATHER_TYPE={cm_weather}
+{forced_date}
 
 [GROOVE]
 VIRTUAL_LAPS=10
@@ -2129,9 +2178,9 @@ AMBIENT={ambient_temp:.1}
 ROAD={road_temp:.1}
 
 [WIND]
-DIRECTION_DEG=-1
-SPEED_KMH_MAX=40
-SPEED_KMH_MIN=2
+DIRECTION_DEG={wind_degrees}
+SPEED_KMH_MAX={wind_max}
+SPEED_KMH_MIN={wind_min}
 
 [ASSISTS]
 ABS={abs}
@@ -2992,6 +3041,7 @@ fn open_folder(ac_path: String, documents_path: String, folder_type: String, fol
     let path = match folder_type.as_str() {
         "cars" => Path::new(&ac_path).join("content").join("cars").join(folder_id),
         "tracks" => Path::new(&ac_path).join("content").join("tracks").join(folder_id),
+        "traffic_data" => Path::new(&ac_path).join("extension").join("lua").join("tools").join("csp-traffic-tool").join("data"),
         "mod" => Path::new(&ac_path).join(folder_id),
         "cfg" => cfg_dir,
         "absolute" => Path::new(&folder_id).to_path_buf(),
@@ -7032,6 +7082,19 @@ pub fn run() {
             read_pure_ctrl,
             write_pure_ctrl,
             launch_race,
+            csp_modes::list_csp_modes,
+            csp_modes::list_drift_challenge_tracks,
+            csp_modes::csp_traffic_tool_status,
+            csp_modes::csp_prepare_traffic_tool,
+            csp_modes::csp_install_traffic_data,
+            traffic_car::traffic_car_existing,
+            traffic_car::traffic_car_protected_models,
+            traffic_car::add_car_to_csp_traffic,
+            traffic_car::list_traffic_cars,
+            traffic_car::remove_traffic_car,
+            csp_modes::csp_traffic_track_has_config,
+            csp_modes::read_csp_mode_settings,
+            csp_modes::write_csp_mode_setting,
             launch_ac_only, // ⭐ Ajouté
             set_ac_language, // ⭐ NOUVEAU
             check_ac_capabilities,
@@ -7133,6 +7196,44 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn test_track_metadata_encodings_and_pitboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui_track.json");
+        let ansi = b"{\"name\":\"Circuit caf\xe9\",\"geotags\":[\"50\xb0\"],\"pitboxes\":\"36\"}";
+        fs::write(&path, ansi).unwrap();
+        let text = read_track_metadata(&path).unwrap();
+        assert_eq!(extract_json_string(&text, "name").as_deref(), Some("Circuit café"));
+        assert_eq!(extract_json_number(&text, "pitboxes"), Some(36));
+
+        let text = "{\"name\":\"Circuit café\",\"pitboxes\":24}";
+        assert_eq!(decode_track_metadata(text.as_bytes()), text);
+        for little_endian in [true, false] {
+            let mut bytes = if little_endian { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+            for ch in text.encode_utf16() {
+                bytes.extend_from_slice(&if little_endian { ch.to_le_bytes() } else { ch.to_be_bytes() });
+            }
+            assert_eq!(decode_track_metadata(&bytes), text);
+            assert_eq!(extract_json_number(&decode_track_metadata(&bytes), "pitboxes"), Some(24));
+        }
+    }
+
+    #[test]
+    fn test_track_cache_version() {
+        assert!(read_track_cache("[]").is_none());
+        assert!(read_track_cache(r#"{"version":0,"tracks":[]}"#).is_none());
+        let cache = TrackCache { version: TRACK_CACHE_VERSION, tracks: Vec::new() };
+        assert!(read_track_cache(&serde_json::to_string(&cache).unwrap()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_local_track_pitboxes_when_provided() {
+        if let (Ok(path), Ok(expected)) = (env::var("QARL_TEST_TRACK_FILE"), env::var("QARL_TEST_TRACK_PITBOXES")) {
+            let text = read_track_metadata(Path::new(&path)).unwrap();
+            assert_eq!(extract_json_number(&text, "pitboxes"), Some(expected.parse().unwrap()));
+        }
+    }
 
     #[test]
     fn test_split_safe_dlss_cases() {

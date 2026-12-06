@@ -2,6 +2,7 @@
   import { appState } from '$lib/stores/appState.svelte.js';
   import { convertFileSrc, invoke } from '@tauri-apps/api/core';
   import { generateGrid } from '$lib/utils/sessionGenerator.js';
+  import { confirmCspModeLaunch } from '$lib/utils/cspModeLaunch.js';
   import { getWeatherIcon, translateWeatherName } from '$lib/utils/weatherUtils.js';
   import { t, locale } from 'svelte-i18n';
   import LanguagePicker from '$lib/components/LanguagePicker.svelte';
@@ -82,8 +83,9 @@
   // ⭐ Génération réactive de la grille
   let aiGrid = $derived.by(() => {
     if (!appState.selectedCar || appState.cars.length === 0) return [];
-    return generateGrid(appState.selectedCar, appState.cars, appState.session);
+    return generateGrid(appState.selectedCar, appState.cars, appState.session, appState.cspModes);
   });
+  let displayedOpponents = $derived(appState.session.type === 'CSP:revenant' ? aiGrid.length : appState.session.opponentsCount);
 
   // ⭐ Affichage météo pour la carte Session
   let weatherDisplay = $derived.by(() => {
@@ -162,15 +164,19 @@
 
     isLaunching = true;
     try {
+      const trackId = appState.selectedTrack.id;
+      const layoutId = appState.selectedTrackLayout?.id || "";
+      const selectedGrid = aiGrid;
+      if (!await confirmCspModeLaunch(appState.session.type, appState.cspModes, appState.acPath, selectedGrid.length, trackId, appState.selectedTrackLayout?.pitboxes, layoutId)) return;
       await invoke('launch_race', {
         acPath: appState.acPath,
         documentsPath: appState.documentsPath,
         carId: appState.selectedCar.id,
         skinId: appState.selectedCarSkin?.name || "",
-        trackId: appState.selectedTrack.id,
-        layoutId: appState.selectedTrackLayout?.id || "",
+        trackId,
+        layoutId,
         sessionData: appState.session,
-        aiGrid: aiGrid // ⭐ On envoie la grille générée
+        aiGrid: selectedGrid // ⭐ On envoie la grille générée
       });
       // Le jeu se lance en arrière-plan
     } catch (e) {
@@ -338,12 +344,14 @@
     <div class="recap-card clickable" onclick={() => { appState.activeTab = 'tab-session'; }} onkeydown={(event) => handleCardKeydown(event, 'tab-session')} role="button" tabindex="0">
       <div class="recap-label">{$t('sidebar.session')}</div>
       <div class="recap-title">
-        {(appState.session.type === 'RACE_QUICK' || appState.session.type === 'RACE_WEEKEND') 
+        {appState.session.type.startsWith('CSP:')
+          ? (appState.cspModes.find(mode => `CSP:${mode.id}` === appState.session.type)?.name || appState.session.type.slice(4))
+          : (appState.session.type === 'RACE_QUICK' || appState.session.type === 'RACE_WEEKEND')
           ? $t('sidebar.race_with_laps', { values: { count: appState.session.laps } }) 
           : $t(`session.types.${appState.session.type.toLowerCase()}`)}
       </div>
       <div class="recap-sub">
-        {$t('sidebar.opponents', { values: { count: appState.session.opponentsCount } })}
+        {$t('sidebar.opponents', { values: { count: displayedOpponents } })}
       </div>
     </div>
 
@@ -428,12 +436,12 @@
     </div>
 
     <!-- ⭐ CARTE GRILLE DE DÉPART -->
-    {#if appState.selectedCar && appState.session.opponentsCount > 0}
+    {#if appState.selectedCar && displayedOpponents > 0}
       <div class="recap-card clickable grid-recap-card" onclick={() => appState.activeTab = 'tab-session'} onkeydown={(event) => handleCardKeydown(event, 'tab-session')} role="button" tabindex="0" style="cursor: pointer;">
         <div class="recap-label" style="margin-bottom: 6px;">
           <span>{$t('sidebar.grid')}</span>
           <span style="font-size: 0.65rem; color: var(--accent); background: var(--accent-muted); padding: 2px 6px; border-radius: 4px;">
-            {$t('sidebar.cars_count', { values: { count: appState.session.opponentsCount + 1 } })}
+            {$t('sidebar.cars_count', { values: { count: displayedOpponents + 1 } })}
           </span>
         </div>
         

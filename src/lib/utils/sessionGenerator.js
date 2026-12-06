@@ -11,16 +11,20 @@ function getRandomName() {
  * @param {any} playerCar
  * @param {any[]} allCars
  * @param {any} sessionSettings
+ * @param {{ id: string, base_mode: string }[]} cspModes
  * @returns {any[]}
  */
-export function generateGrid(playerCar, allCars, sessionSettings) {
+export function generateGrid(playerCar, allCars, sessionSettings, cspModes = []) {
   // ⭐ Si ce n'est pas une course, on ne génère pas d'IA
-  if (sessionSettings.type !== 'RACE_QUICK' && sessionSettings.type !== 'RACE_WEEKEND') return [];
+  const cspMode = cspModes.find(mode => `CSP:${mode.id}` === sessionSettings.type);
+  if (sessionSettings.type !== 'RACE_QUICK' && sessionSettings.type !== 'RACE_WEEKEND'
+      && cspMode?.base_mode !== 'TRACK_DAY' && cspMode?.base_mode !== 'RACE') return [];
   
   if (!playerCar || !allCars || allCars.length === 0) return [];
 
   // ⭐ RESTAURATION : Les variables de base
-  const opponentsCount = sessionSettings.opponentsCount || 0;
+  const requestedOpponents = sessionSettings.opponentsCount || 0;
+  const opponentsCount = cspMode?.id === 'revenant' ? Math.min(requestedOpponents, 1) : requestedOpponents;
   const gridType = sessionSettings.gridType || 'RANDOM';
 
   // ⭐ RESTAURATION : Mode Grille Personnalisée
