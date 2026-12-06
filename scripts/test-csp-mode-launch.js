@@ -24,6 +24,7 @@ const dependencies = {
       if (prepareError) throw prepareError;
       return undefined;
     }
+    if (command === 'traffic_lists_apply') return undefined;
     if (command === 'csp_install_traffic_data') {
       if (downloadError) throw downloadError;
       return installResult;
@@ -77,7 +78,8 @@ assert.deepEqual(dialogs.splice(0), []);
 assert.deepEqual(trafficRequests.splice(0), [
   ['csp_traffic_tool_status', { acPath: 'ac' }],
   ['csp_traffic_track_has_config', { acPath: 'ac', trackId: 'circuit', layoutId: 'layout' }],
-  ['csp_prepare_traffic_tool', { acPath: 'ac' }]
+  ['csp_prepare_traffic_tool', { acPath: 'ac' }],
+  ['traffic_lists_apply', { acPath: 'ac' }]
 ]);
 trafficTrackConfig = false;
 assert.equal(await launchTraffic(), true);
@@ -87,7 +89,7 @@ trafficStatus = { state: 'disabled', data_present: false };
 events = [];
 assert.equal(await launchTraffic(), true);
 assert.deepEqual(dialogs.splice(0), [['confirm', 'session.csp.traffic_data']]);
-assert.deepEqual(events, ['csp_traffic_tool_status', 'csp_traffic_track_has_config', 'confirm', 'csp_prepare_traffic_tool']);
+assert.deepEqual(events, ['csp_traffic_tool_status', 'csp_traffic_track_has_config', 'confirm', 'csp_prepare_traffic_tool', 'traffic_lists_apply']);
 trafficRequests = [];
 confirmResult = false;
 assert.equal(await launchTraffic(), false);

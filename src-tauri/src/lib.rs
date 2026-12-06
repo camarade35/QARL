@@ -17,6 +17,7 @@ mod featured_timings;
 mod csp_seven_zip;
 mod csp_modes;
 mod traffic_car;
+mod traffic_lists;
 
 // ⭐ Listes officielles des IDs de dossiers Kunos basées sur les captures
 const KUNOS_CARS: &[&str] = &[
@@ -7092,6 +7093,12 @@ pub fn run() {
             traffic_car::add_car_to_csp_traffic,
             traffic_car::list_traffic_cars,
             traffic_car::remove_traffic_car,
+            traffic_lists::traffic_lists_get,
+            traffic_lists::traffic_lists_initialize,
+            traffic_lists::traffic_lists_change,
+            traffic_lists::traffic_lists_add_car,
+            traffic_lists::traffic_lists_purge,
+            traffic_lists::traffic_lists_apply,
             csp_modes::csp_traffic_track_has_config,
             csp_modes::read_csp_mode_settings,
             csp_modes::write_csp_mode_setting,

@@ -9,13 +9,14 @@
   import { cspModeCarRule, cspModeText } from '$lib/utils/cspModeText.js';
   import { isSliderValueValid, trafficSettingSlider } from '$lib/utils/cspModeRules.js';
   import { t, locale } from 'svelte-i18n';
-  import { alert, confirm } from '$lib/stores/dialog.svelte';
+  import { alert, confirm, prompt } from '$lib/stores/dialog.svelte';
   import { openUrl } from '@tauri-apps/plugin-opener';
 
   type ModeSetting = { section: string; key: string; label: string; hint: string; value: string; default_value: string };
   type TrafficStatus = { state: 'active' | 'disabled' | 'missing' | 'incomplete'; data_present: boolean };
   type TrafficProgress = { phase: 'preparing' | 'downloading' | 'extracting' | 'installing'; current: number; total: number | null };
   type TrafficInstallResult = { installed: number; preserved: number };
+  type TrafficLists = { initialized: boolean; selected: number; lists: Array<{ id: number; name: string; cars: string[] }>; cars: string[] };
   let modeSettings = $state<ModeSetting[]>([]);
   let trafficStatus = $state<TrafficStatus | null>(null);
   let cspError = $state('');
@@ -32,9 +33,17 @@
   let trafficCars = $state<string[]>([]);
   let trafficCarsError = $state('');
   let trafficCarsSearch = $state('');
+  let trafficLists = $state<TrafficLists | null>(null);
+  let trafficLibrarySearch = $state('');
+  let currentTrafficList = $derived(trafficLists?.lists.find(list => list.id === trafficLists?.selected));
   let filteredTrafficCars = $derived(trafficCars.filter(id => {
     const name = appState.cars.find(car => car.id === id)?.name || id;
     const search = trafficCarsSearch.trim().toLocaleLowerCase();
+    return id.toLocaleLowerCase().includes(search) || name.toLocaleLowerCase().includes(search);
+  }));
+  let filteredTrafficLibrary = $derived((trafficLists?.cars || []).filter(id => {
+    const name = appState.cars.find(car => car.id === id)?.name || id;
+    const search = trafficLibrarySearch.trim().toLocaleLowerCase();
     return id.toLocaleLowerCase().includes(search) || name.toLocaleLowerCase().includes(search);
   }));
   let rangeDrafts = $state<Record<string, string>>({});
@@ -65,6 +74,7 @@
     modeSettings = [];
     rangeDrafts = {};
     trafficStatus = null;
+    trafficLists = null;
     if (!mode || !acPath || !documentsPath) return;
     let active = true;
     invoke<ModeSetting[]>('read_csp_mode_settings', { acPath, documentsPath, id: mode.id }).then(settings => {
@@ -144,11 +154,67 @@
 
   async function refreshTrafficCars() {
     try {
-      trafficCars = await invoke<string[]>('list_traffic_cars', { acPath: appState.acPath });
+      trafficLists = await invoke<TrafficLists>('traffic_lists_get', { acPath: appState.acPath });
+      trafficCars = trafficLists.initialized
+        ? trafficLists.lists.find(list => list.id === trafficLists?.selected)?.cars || []
+        : await invoke<string[]>('list_traffic_cars', { acPath: appState.acPath });
       trafficCarsError = '';
     } catch (error) {
       trafficCars = [];
       trafficCarsError = String(error);
+    }
+  }
+
+  async function initializeTrafficLists() {
+    if (!await confirm($t('session.csp.lists.initialize_confirm'), $t('session.csp.lists.title'), 'info')) return;
+    trafficCarBusy = true;
+    try {
+      await invoke('traffic_lists_initialize', { acPath: appState.acPath });
+      await refreshTrafficCars();
+    } catch (error) {
+      trafficCarsError = String(error);
+    } finally {
+      trafficCarBusy = false;
+    }
+  }
+
+  async function changeTrafficList(action: string, listId: number, name = '', carId = '') {
+    trafficCarBusy = true;
+    try {
+      await invoke('traffic_lists_change', { acPath: appState.acPath, action, listId, name, carId });
+      await refreshTrafficCars();
+    } catch (error) {
+      trafficCarsError = String(error);
+    } finally {
+      trafficCarBusy = false;
+    }
+  }
+
+  async function nameTrafficList(action: 'create' | 'rename') {
+    const name = await prompt($t('session.csp.lists.name_prompt'), action === 'rename' ? currentTrafficList?.name || '' : '', $t('session.csp.lists.title'));
+    if (typeof name !== 'string') return;
+    await changeTrafficList(action, trafficLists?.selected ?? 0, name);
+  }
+
+  async function deleteTrafficList() {
+    if (!trafficLists || !currentTrafficList || currentTrafficList.id === 0) return;
+    if (await confirm($t('session.csp.lists.delete_confirm', { values: { name: currentTrafficList.name } }), $t('session.csp.lists.title'), 'warning')) {
+      await changeTrafficList('delete', currentTrafficList.id);
+    }
+  }
+
+  async function purgeTrafficCar(id: string) {
+    const name = appState.cars.find(car => car.id === id)?.name || id;
+    if (!await confirm($t('session.csp.lists.purge_confirm', { values: { car: name } }),
+      $t('session.csp.lists.title'), 'warning')) return;
+    trafficCarBusy = true;
+    try {
+      await invoke('traffic_lists_purge', { acPath: appState.acPath, carId: id });
+      await refreshTrafficCars();
+    } catch (error) {
+      trafficCarsError = String(error);
+    } finally {
+      trafficCarBusy = false;
     }
   }
 
@@ -169,6 +235,10 @@
     const acPath = appState.acPath;
     trafficCarBusy = true;
     try {
+      if (trafficLists?.initialized && trafficLists.cars.includes(car.id)) {
+        await changeTrafficList('add', trafficLists.selected, '', car.id);
+        return;
+      }
       const protectedModels = await invoke<string[]>('traffic_car_protected_models', { acPath, carId: car.id });
       const warnings = [$t('session.csp.traffic_car_warning', { values: { car: car.name } })];
       if (protectedModels.length) {
@@ -176,6 +246,16 @@
       }
       if (!await confirm(warnings.join('\n\n'),
         $t('session.csp.traffic_car_title'), 'warning', $t('session.csp.continue'), $t('common.cancel'))) return;
+      if (trafficLists?.initialized) {
+        const result = await invoke<{ defaults: Array<{ file: string; section: string; key: string; fallback: number }> }>('traffic_lists_add_car', {
+          acPath, carId: car.id, listId: trafficLists.selected
+        });
+        await refreshTrafficCars();
+        await alert([$t('session.csp.lists.car_added'), $t('session.csp.traffic_car_test'),
+          ...result.defaults.map(value => $t('session.csp.traffic_car_default', { values: value }))].join('\n\n'),
+          $t('session.csp.traffic_car_title'), 'info');
+        return;
+      }
       const existing = await invoke<string[]>('traffic_car_existing', { acPath, carId: car.id });
       if (existing.length && !await confirm($t('session.csp.traffic_car_replace', { values: { files: existing.join('\n') } }),
         $t('session.csp.traffic_car_title'), 'warning', $t('session.csp.traffic_car_replace_button'), $t('common.cancel'))) return;
@@ -201,6 +281,13 @@
     trafficCarBusy = true;
     const acPath = appState.acPath;
     try {
+      if (trafficLists?.initialized) {
+        const name = appState.cars.find(car => car.id === id)?.name || id;
+        if (await confirm($t('session.csp.lists.remove_car_confirm', { values: { car: name } }), $t('session.csp.lists.title'), 'warning')) {
+          await changeTrafficList('remove', trafficLists.selected, '', id);
+        }
+        return;
+      }
       const existing = await invoke<string[]>('traffic_car_existing', { acPath, carId: id });
       const name = appState.cars.find(car => car.id === id)?.name || id;
       if (!await confirm($t('session.csp.traffic_car_remove_confirm', { values: { car: name, files: existing.join('\n') } }),
@@ -615,31 +702,105 @@
         <div id="traffic-cars-panel">
         {#if trafficCarsOpen}
           <section class="traffic-cars-panel">
-            <p>{$t('session.csp.traffic_car_folder_info')}</p>
-            <p>{$t('session.csp.traffic_help.car_colors')}</p>
-            <div class="traffic-cars-actions">
-              <button type="button" class="filter-btn" disabled={trafficCarBusy} onclick={chooseTrafficCar}>{$t('session.csp.traffic_car_choose')}</button>
+            {#if trafficLists?.initialized}
+              <div class="traffic-list-controls">
+                <div class="traffic-list-select">
+                  <label for="traffic-list">{$t('session.csp.lists.select')}</label>
+                  <select id="traffic-list" value={trafficLists.selected} disabled={trafficCarBusy}
+                    onchange={async (event) => {
+                      const element = event.currentTarget;
+                      await changeTrafficList('select', Number(element.value));
+                      element.value = String(trafficLists?.selected ?? 0);
+                    }}>
+                    {#each trafficLists.lists as list (list.id)}
+                      <option value={list.id}>{list.id === 0 ? $t('session.csp.lists.default') : list.name}</option>
+                    {/each}
+                  </select>
+                </div>
+                <div class="traffic-cars-actions">
+                  <button type="button" class="filter-btn" disabled={trafficCarBusy} onclick={() => nameTrafficList('create')}>{$t('session.csp.lists.create')}</button>
+                  <button type="button" class="filter-btn" disabled={trafficCarBusy || trafficLists.selected === 0} onclick={() => nameTrafficList('rename')}>{$t('session.csp.lists.rename')}</button>
+                  <button type="button" class="filter-btn" disabled={trafficCarBusy || trafficLists.selected === 0} onclick={deleteTrafficList}>{$t('session.csp.lists.delete')}</button>
+                </div>
+              </div>
+              <p class="traffic-hint">{$t('session.csp.lists.launch_hint')}</p>
+            {:else}
+              <p>{$t('session.csp.traffic_car_folder_info')}</p>
+              {#if trafficLists && !trafficLists.initialized}
+                <button type="button" class="filter-btn" disabled={trafficCarBusy} onclick={initializeTrafficLists}>{$t('session.csp.lists.initialize')}</button>
+              {/if}
+            {/if}
+
+            {#if trafficCarsError}
+              <p role="alert" style="color: var(--danger); white-space: pre-wrap">{$t('common.error')}: {trafficCarsError}</p>
+            {/if}
+
+            <div class="traffic-cars-columns" class:has-library={trafficLists?.initialized}>
+            <div class="traffic-cars-section">
+              <div class="traffic-section-heading">
+                <h3>{trafficLists?.initialized ? $t('session.csp.lists.cars_title', { values: { count: trafficCars.length } }) : $t('session.csp.traffic_car_manage')}</h3>
+                <button type="button" class="filter-btn" disabled={trafficCarBusy} onclick={chooseTrafficCar}>
+                  {trafficLists?.initialized ? $t('session.csp.lists.add_from_cars') : $t('session.csp.traffic_car_choose')}
+                </button>
+              </div>
+              <p class="traffic-hint">{$t('session.csp.traffic_help.car_colors')}</p>
+              {#if !trafficCarsError && trafficCars.length === 0}
+                <p class="traffic-hint">{trafficLists?.initialized ? $t('session.csp.lists.empty') : $t('session.csp.traffic_car_empty')}</p>
+              {:else if trafficCars.length > 0}
+                <input type="search" class="traffic-cars-search" bind:value={trafficCarsSearch} placeholder={$t('cars.search_placeholder')} aria-label={$t('cars.search_placeholder')} />
+                <ul class="traffic-cars-list">
+                  {#each filteredTrafficCars as id (id)}
+                    {@const name = appState.cars.find(car => car.id === id)?.name || id}
+                    <li>
+                      <span class="traffic-car-name">{name}{#if name !== id} <small>({id})</small>{/if}</span>
+                      <button type="button" class="filter-btn" disabled={trafficCarBusy} aria-label={trafficLists?.initialized ? $t('session.csp.lists.remove_car_label', { values: { car: name } }) : $t('session.csp.traffic_car_remove_label', { values: { car: name } })} onclick={() => removeTrafficCar(id)}>{trafficLists?.initialized ? $t('session.csp.lists.remove_car') : $t('session.csp.traffic_car_remove')}</button>
+                    </li>
+                  {:else}
+                    <li>{$t('cars.empty')}</li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+
+            {#if trafficLists?.initialized}
+              <div class="traffic-library">
+                <div class="traffic-section-heading">
+                  <h3>{$t('session.csp.lists.library_open')}</h3>
+                </div>
+                <p class="traffic-hint">{$t('session.csp.lists.library_hint')}</p>
+                {#if trafficCarsError}
+                  <p role="alert" style="color: var(--danger); white-space: pre-wrap">{$t('common.error')}: {trafficCarsError}</p>
+                {/if}
+                {#if trafficLists.cars.length === 0}
+                  <p class="traffic-hint">{$t('session.csp.lists.library_empty')}</p>
+                {:else}
+                  <input type="search" class="traffic-cars-search" bind:value={trafficLibrarySearch} placeholder={$t('cars.search_placeholder')} aria-label={$t('session.csp.lists.library_search')} />
+                  <ul class="traffic-cars-list">
+                    {#each filteredTrafficLibrary as id (id)}
+                      {@const name = appState.cars.find(car => car.id === id)?.name || id}
+                      {@const inList = currentTrafficList?.cars.includes(id)}
+                      {@const used = trafficLists.lists.some(list => list.cars.includes(id))}
+                      <li>
+                        <span class="traffic-car-name">{name}{#if name !== id} <small>({id})</small>{/if}</span>
+                        {#if inList}
+                          <span class="traffic-hint">{$t('session.csp.lists.in_list')}</span>
+                        {:else}
+                          <button type="button" class="filter-btn" disabled={trafficCarBusy} aria-label={$t('session.csp.lists.add_existing_label', { values: { car: name } })} onclick={() => changeTrafficList('add', trafficLists!.selected, '', id)}>{$t('session.csp.lists.add_existing')}</button>
+                        {/if}
+                        <button type="button" class="filter-btn" disabled={trafficCarBusy || used} aria-label={$t('session.csp.lists.purge_label', { values: { car: name } })} onclick={() => purgeTrafficCar(id)}>{$t('session.csp.lists.purge')}</button>
+                      </li>
+                    {:else}
+                      <li>{$t('cars.empty')}</li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            {/if}
+            </div>
+            <div class="traffic-cars-actions traffic-folder-actions">
               <button type="button" class="filter-btn" onclick={openTrafficData}>{$t('session.csp.traffic_car_open_folder')}</button>
               <button type="button" class="filter-btn" disabled={trafficCarBusy} onclick={refreshTrafficCars}>{$t('session.csp.traffic_car_refresh')}</button>
             </div>
-            {#if trafficCarsError}
-              <p role="alert" style="color: var(--danger); white-space: pre-wrap">{$t('common.error')}: {trafficCarsError}</p>
-            {:else if trafficCars.length === 0}
-              <p>{$t('session.csp.traffic_car_empty')}</p>
-            {:else}
-              <input type="search" class="traffic-cars-search" bind:value={trafficCarsSearch} placeholder={$t('cars.search_placeholder')} aria-label={$t('cars.search_placeholder')} />
-              <ul class="traffic-cars-list">
-                {#each filteredTrafficCars as id (id)}
-                  {@const name = appState.cars.find(car => car.id === id)?.name || id}
-                  <li>
-                    <span class="traffic-car-name">{name}{#if name !== id} <small>({id})</small>{/if}</span>
-                    <button type="button" class="filter-btn" disabled={trafficCarBusy} aria-label={$t('session.csp.traffic_car_remove_label', { values: { car: name } })} onclick={() => removeTrafficCar(id)}>{$t('session.csp.traffic_car_remove')}</button>
-                  </li>
-                {:else}
-                  <li>{$t('cars.empty')}</li>
-                {/each}
-              </ul>
-            {/if}
           </section>
         {/if}
         </div>
@@ -830,6 +991,20 @@
   }
   .traffic-cars-panel {
     margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .traffic-cars-columns {
+    max-width: 900px;
+  }
+  .traffic-cars-columns.has-library {
+    max-width: none;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
+    grid-auto-rows: 1fr;
+    align-items: stretch;
+    gap: 16px;
   }
   .traffic-cars-toggle {
     width: 100%;
@@ -840,19 +1015,71 @@
   .traffic-cars-actions {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
+  }
+  .traffic-cars-panel .filter-btn,
+  .traffic-cars-panel select,
+  .traffic-cars-panel input[type="search"] {
+    box-sizing: border-box;
+    min-height: 42px;
+  }
+  .traffic-list-controls {
+    display: flex;
+    align-items: end;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .traffic-list-select {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1 1 220px;
+    max-width: 300px;
+  }
+  .traffic-list-select label {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+  }
+  .traffic-hint {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: 0.82rem;
+    line-height: 1.5;
+  }
+  .traffic-cars-section, .traffic-library {
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 14px;
+  }
+  .traffic-section-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    min-height: 42px;
+    margin-bottom: 8px;
+  }
+  .traffic-section-heading h3 {
+    margin: 0;
+    font-size: 0.95rem;
+  }
+  .traffic-folder-actions {
+    padding-top: 2px;
   }
   .traffic-cars-list {
     max-height: 260px;
     overflow-y: auto;
     list-style: none;
     padding: 0;
-    max-width: 700px;
+    margin: 8px 0 0;
   }
   .traffic-cars-list li {
     display: flex;
     align-items: center;
     gap: 12px;
+    flex-wrap: wrap;
     padding: 8px;
     border-bottom: 1px solid var(--border);
   }
@@ -861,10 +1088,24 @@
     min-width: 0;
     overflow-wrap: anywhere;
   }
+  .traffic-car-name small {
+    margin-left: 0.35em;
+    color: var(--text-secondary);
+  }
   .traffic-cars-search {
     display: block;
     margin-top: 12px;
     width: min(100%, 400px);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    padding: 10px 12px;
+    border-radius: var(--r-sm);
+    font: inherit;
+  }
+  .traffic-cars-search:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 </style>
 

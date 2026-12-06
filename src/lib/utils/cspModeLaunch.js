@@ -59,6 +59,9 @@ export async function confirmCspModeLaunch(type, modes, acPath, aiCount, trackId
   }
   if (warnings.length && !await confirm(warnings.join('\n\n'), translate('session.csp.warning_title'), 'warning',
     translate('session.csp.continue'), translate('common.cancel'))) return false;
-  if (mode.id === 'traffic') await invoke('csp_prepare_traffic_tool', { acPath });
+  if (mode.id === 'traffic') {
+    await invoke('csp_prepare_traffic_tool', { acPath });
+    await invoke('traffic_lists_apply', { acPath });
+  }
   return true;
 }

@@ -25,6 +25,7 @@ for (const language of languages) {
   assert.deepEqual(Object.keys(csp.revenant_help).sort(), Object.keys(dictionaries.fr.session.csp.revenant_help).sort());
   assert.deepEqual(Object.keys(csp.walking_help).sort(), Object.keys(dictionaries.fr.session.csp.walking_help).sort());
   assert.deepEqual(Object.keys(csp.traffic_help).sort(), Object.keys(dictionaries.fr.session.csp.traffic_help).sort());
+  assert.deepEqual(Object.keys(csp.lists).sort(), Object.keys(dictionaries.fr.session.csp.lists).sort());
   locale.set(language);
   const translate = get(t);
   for (const key of Object.keys(csp.drift_help)) {
@@ -52,6 +53,11 @@ for (const language of languages) {
     assert.ok(csp[key], `${language}: ${key}`);
   }
   assert.match(translate('session.csp.traffic_car_remove_confirm', { values: { car: 'Example', files: 'example.json' } }), /Example[\s\S]*example\.json/);
+  assert.match(translate('session.csp.lists.remove_car_confirm', { values: { car: 'Example' } }), /Example/);
+  assert.match(translate('session.csp.lists.delete_confirm', { values: { name: 'Example' } }), /Example/);
+  assert.match(translate('session.csp.lists.cars_title', { values: { count: 12 } }), /12/);
+  assert.match(translate('session.csp.lists.add_existing_label', { values: { car: 'Example' } }), /Example/);
+  assert.match(translate('session.csp.lists.purge_label', { values: { car: 'Example' } }), /Example/);
   assert.match(translate('session.csp.traffic_car_replace', { values: { files: 'example.json' } }), /example\.json/);
   assert.ok(csp.traffic_car_protected, `${language}: traffic_car_protected`);
   assert.match(translate('session.csp.traffic_car_protected', { values: { files: 'example.kn5' } }), /example\.kn5/);

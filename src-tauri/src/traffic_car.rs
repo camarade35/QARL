@@ -7,7 +7,7 @@ const MAX_ACD_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_ENTRY_SIZE: usize = 16 * 1024 * 1024;
 const CSP_KN5_ENCRYPTION_MARKER: &[u8] = b"__AC_SHADERS_PATCH_KN5ENC_v1__";
 
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -16,7 +16,7 @@ fn safe_name(name: &str) -> bool {
         && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn tool_data(ac: &Path) -> Result<PathBuf, String> {
+pub(crate) fn tool_data(ac: &Path) -> Result<PathBuf, String> {
     let tool = ac.join("extension").join("lua").join("tools").join("csp-traffic-tool");
     if !tool.join("tool.lua").is_file() || !tool.join("manifest.ini").is_file() {
         return Err("Traffic Planner n'est pas installé ou est incomplet.".into());
@@ -37,8 +37,12 @@ fn output_names(id: &str) -> Result<[String; 4], String> {
 #[tauri::command]
 pub fn traffic_car_existing(ac_path: String, car_id: String) -> Result<Vec<String>, String> {
     let data = tool_data(Path::new(&ac_path))?;
+    existing_in(&data, &car_id)
+}
+
+fn existing_in(data: &Path, car_id: &str) -> Result<Vec<String>, String> {
     let mut existing = Vec::new();
-    for name in output_names(&car_id)? {
+    for name in output_names(car_id)? {
         match fs::symlink_metadata(data.join(&name)) {
             Ok(meta) if meta.file_type().is_file() => existing.push(name),
             Ok(_) => return Err(format!("La destination {} n'est pas un fichier ordinaire.", data.join(name).display())),
@@ -49,7 +53,7 @@ pub fn traffic_car_existing(ac_path: String, car_id: String) -> Result<Vec<Strin
     Ok(existing)
 }
 
-fn list_cars(data: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn list_cars(data: &Path) -> Result<Vec<String>, String> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(data).map_err(|e| format!("Lecture de {} : {e}", data.display()))? {
         let entry = entry.map_err(|e| format!("Lecture du dossier Traffic : {e}"))?;
@@ -337,10 +341,8 @@ pub struct TrafficCarResult {
     defaults: Vec<TrafficCarDefault>,
 }
 
-fn install_car(ac: &Path, id: &str, approved_existing: &[String]) -> Result<TrafficCarResult, String> {
-    let _guard = super::csp_modes::TRAFFIC_TOOL_LOCK.lock().map_err(|e| format!("Verrouillage Traffic : {e}"))?;
+pub(crate) fn install_car_in(ac: &Path, id: &str, approved_existing: &[String], data_dir: &Path) -> Result<TrafficCarResult, String> {
     let names = output_names(id)?;
-    let data_dir = tool_data(ac)?;
     let car = ac.join("content").join("cars").join(id);
     if !car.is_dir() { return Err(format!("Voiture introuvable : {id}")); }
     let values = read_data(&car, id)?;
@@ -357,14 +359,14 @@ fn install_car(ac: &Path, id: &str, approved_existing: &[String]) -> Result<Traf
         "lights": lights(values.get("lights.ini")),
         "physics": { "width": track, "length": wheelbase, "mass": mass, "suspensionForce": 30, "suspensionTravel": 0.05, "wheelsGripForce": 7, "suspensionDamping": 15 }
     });
-    let staging = tempfile::Builder::new().prefix(".qarl-traffic-").tempdir_in(&data_dir)
+    let staging = tempfile::Builder::new().prefix(".qarl-traffic-").tempdir_in(data_dir)
         .map_err(|e| format!("Création temporaire : {e}"))?;
     for (source, name) in sources.iter().zip(names.iter()) {
         fs::copy(source, staging.path().join(name)).map_err(|e| format!("Copie de {} : {e}", source.display()))?;
     }
     fs::write(staging.path().join(&names[3]), serde_json::to_vec_pretty(&definition).map_err(|e| e.to_string())?)
         .map_err(|e| format!("Création du JSON Traffic : {e}"))?;
-    let existing = traffic_car_existing(ac.to_string_lossy().to_string(), id.to_string())?;
+    let existing = existing_in(data_dir, id)?;
     if existing.iter().any(|name| !approved_existing.contains(name)) || approved_existing.iter().any(|name| !existing.contains(name)) {
         return Err("Les fichiers existants ont changé ; recommence l'opération.".into());
     }
@@ -401,6 +403,12 @@ fn install_car(ac: &Path, id: &str, approved_existing: &[String]) -> Result<Traf
         return Err(error);
     }
     Ok(TrafficCarResult { defaults })
+}
+
+fn install_car(ac: &Path, id: &str, approved_existing: &[String]) -> Result<TrafficCarResult, String> {
+    let _guard = super::csp_modes::TRAFFIC_TOOL_LOCK.lock().map_err(|e| format!("Verrouillage Traffic : {e}"))?;
+    let data = tool_data(ac)?;
+    install_car_in(ac, id, approved_existing, &data)
 }
 
 #[tauri::command]
