@@ -19,6 +19,10 @@
   type TrafficLists = { initialized: boolean; selected: number; lists: Array<{ id: number; name: string; cars: string[] }>; cars: string[] };
   let modeSettings = $state<ModeSetting[]>([]);
   let trafficStatus = $state<TrafficStatus | null>(null);
+  let trafficLod = $state<number | null>(null);
+  let trafficLodDraft = $state<number | null>(null);
+  let trafficLodError = $state('');
+  let trafficLodBusy = $state(false);
   let cspError = $state('');
   let cspScanError = $state('');
   let driverHelpDialog = $state<HTMLDialogElement>(undefined!);
@@ -74,6 +78,9 @@
     modeSettings = [];
     rangeDrafts = {};
     trafficStatus = null;
+    trafficLod = null;
+    trafficLodDraft = null;
+    trafficLodError = '';
     trafficLists = null;
     if (!mode || !acPath || !documentsPath) return;
     let active = true;
@@ -84,6 +91,9 @@
       invoke<TrafficStatus>('csp_traffic_tool_status', { acPath }).then(status => {
         if (active) trafficStatus = status;
       }).catch(error => { if (active) cspError = String(error); });
+      invoke<number>('csp_traffic_lod_distance', { acPath }).then(value => {
+        if (active) { trafficLod = value; trafficLodDraft = value; }
+      }).catch(error => { if (active) trafficLodError = String(error); });
     }
     return () => { active = false; };
   });
@@ -105,6 +115,38 @@
       cspError = String(error);
     } finally {
       element.disabled = false;
+    }
+  }
+
+  async function refreshTrafficLod() {
+    trafficLodBusy = true;
+    try {
+      const value = await invoke<number>('csp_traffic_lod_distance', { acPath: appState.acPath });
+      trafficLod = value;
+      trafficLodDraft = value;
+      trafficLodError = '';
+    } catch (error) {
+      trafficLod = null;
+      trafficLodDraft = null;
+      trafficLodError = String(error);
+    } finally {
+      trafficLodBusy = false;
+    }
+  }
+
+  async function saveTrafficLod(value: number) {
+    if (trafficLod === null || trafficLodBusy) return;
+    trafficLodBusy = true;
+    try {
+      await invoke('csp_set_traffic_lod_distance', { acPath: appState.acPath, expected: trafficLod, distance: value });
+      trafficLod = value;
+      trafficLodDraft = value;
+      trafficLodError = '';
+    } catch (error) {
+      trafficLodDraft = trafficLod;
+      trafficLodError = String(error);
+    } finally {
+      trafficLodBusy = false;
     }
   }
 
@@ -896,8 +938,30 @@
       {#if selectedMode.id !== 'driver-interview' && selectedMode.allowed_cars}
         <p>{cspModeCarRule(selectedMode, $t)}</p>
       {/if}
-      {#if visibleModeSettings.length}
+      {#if visibleModeSettings.length || selectedMode.id === 'traffic'}
         <div class="group-title">{$t('session.csp.settings')}</div>
+        {#if selectedMode.id === 'traffic'}
+          <div class="row">
+            <div class="field">
+              <label for="traffic-lod-distance">{$t('session.csp.traffic_lod.label')}</label>
+              {#if trafficLod !== null}
+                <output for="traffic-lod-distance">{trafficLodDraft} m</output>
+                <input type="range" class="ini-range" id="traffic-lod-distance" min="10" max="100" step="5"
+                  value={trafficLodDraft ?? trafficLod} disabled={trafficLodBusy}
+                  oninput={(event) => { trafficLodDraft = Number(event.currentTarget.value); }}
+                  onchange={(event) => saveTrafficLod(Number(event.currentTarget.value))} />
+                {#if !isSliderValueValid(String(trafficLodDraft), { min: 10, max: 100, step: 5 })}
+                  <span role="alert" style="font-size: 0.75rem; color: var(--danger)">{$t('session.csp.traffic_help.value_outside_range')}</span>
+                {/if}
+              {/if}
+              <span style="font-size: 0.75rem; color: var(--text-tertiary)">{$t('session.csp.traffic_lod.hint')}</span>
+              {#if trafficLodError}
+                <span role="alert" style="color: var(--danger); white-space: pre-wrap">{$t('common.error')}: {trafficLodError}</span>
+                <button type="button" class="filter-btn" disabled={trafficLodBusy} onclick={refreshTrafficLod}>{$t('session.csp.traffic_car_refresh')}</button>
+              {/if}
+            </div>
+          </div>
+        {/if}
         {#each visibleModeSettings as setting (`${setting.section}:${setting.key}`)}
           {@const slider = trafficSettingSlider(selectedMode.id, setting.section, setting.key)}
           <div class="row">

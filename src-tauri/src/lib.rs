@@ -7086,6 +7086,8 @@ pub fn run() {
             csp_modes::list_csp_modes,
             csp_modes::list_drift_challenge_tracks,
             csp_modes::csp_traffic_tool_status,
+            csp_modes::csp_traffic_lod_distance,
+            csp_modes::csp_set_traffic_lod_distance,
             csp_modes::csp_prepare_traffic_tool,
             csp_modes::csp_install_traffic_data,
             traffic_car::traffic_car_existing,

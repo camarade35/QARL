@@ -491,6 +491,10 @@
       "traffic_data": "Traffic-Modelle oder die Schriftart fehlen möglicherweise. Bitte die Daten prüfen.",
       "traffic_basic": "Modelle und Schriftart sind vorhanden; diese einfache Prüfung überprüft nicht alle Ressourcen oder die Strecke.",
       "traffic_car_manage": "Verkehrsfahrzeuge verwalten",
+      "traffic_lod": {
+        "label": "Distanz für detailliertes Modell",
+        "hint": "Ab dieser Entfernung verwendet Traffic das entfernte Modell. Standard: 80 m. Diese Einstellung ändert TrafficCar.lua; ein Update von Traffic Tool kann sie zurücksetzen. Wirksam beim nächsten Start."
+      },
       "lists": {
         "title": "Traffic-Fahrzeuglisten",
         "initialize": "Fahrzeuglisten aktivieren",

@@ -491,6 +491,10 @@
       "traffic_data": "Les modèles ou la police Traffic semblent manquer. Vérifiez les données de l’outil.",
       "traffic_basic": "Des modèles et la police sont présents ; ce contrôle ne vérifie pas toutes les ressources ni le circuit.",
       "traffic_car_manage": "Gérer les voitures du trafic",
+      "traffic_lod": {
+        "label": "Distance du modèle détaillé",
+        "hint": "Au-delà de cette distance, Traffic utilise le modèle distant. Par défaut : 80 m. Modifier cette valeur écrit dans TrafficCar.lua ; une mise à jour de Traffic Tool peut la réinitialiser. Prend effet au prochain lancement."
+      },
       "lists": {
         "title": "Listes de voitures Traffic",
         "initialize": "Activer les listes de voitures",

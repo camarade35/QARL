@@ -266,6 +266,76 @@ pub fn csp_traffic_tool_status(ac_path: String) -> Result<TrafficToolStatus, Str
     Ok(TrafficToolStatus { state, data_present })
 }
 
+fn traffic_lod_path(ac: &Path) -> Result<std::path::PathBuf, String> {
+    let tool = ac.join("extension").join("lua").join("tools").join("csp-traffic-tool");
+    if !tool.join("tool.lua").is_file() || !tool.join("manifest.ini").is_file() {
+        return Err("Traffic Tool actif est absent ou incomplet ; installez-le avant de régler la distance LOD.".into());
+    }
+    let path = tool.join("src").join("simulation").join("TrafficCar.lua");
+    let metadata = fs::symlink_metadata(&path).map_err(|e| format!("Lecture de {} : {e}", path.display()))?;
+    if !metadata.file_type().is_file() { return Err(format!("{} n'est pas un fichier ordinaire.", path.display())); }
+    Ok(path)
+}
+
+fn traffic_lod_value(content: &str) -> Result<(std::ops::Range<usize>, u32), String> {
+    if content.match_indices("function TrafficCar:updateLODs()").count() != 1 {
+        return Err("La fonction LOD de Traffic Tool est absente ou ambiguë ; aucune modification effectuée.".into());
+    }
+    let mut found = Vec::new();
+    for prefix in [
+        "function TrafficCar:updateLODs()\n  if self._distanceSquared < ",
+        "function TrafficCar:updateLODs()\r\n  if self._distanceSquared < ",
+    ] {
+        for (start, _) in content.match_indices(prefix) {
+            if start != 0 && content.as_bytes()[start - 1] != b'\n' { continue; }
+            let start = start + prefix.len();
+            let end = start + content[start..].bytes().take_while(u8::is_ascii_digit).count();
+            let remainder = &content[end..];
+            let suffix = "^2 ~= (self._fullLOD ~= nil) then";
+            if start == end || !(remainder == suffix || remainder.starts_with(&format!("{suffix}\n")) || remainder.starts_with(&format!("{suffix}\r\n"))) {
+                return Err("La condition LOD de Traffic Tool n'est pas reconnue ; aucune modification effectuée.".into());
+            }
+            let value = content[start..end].parse::<u32>().map_err(|e| format!("Distance LOD invalide : {e}"))?;
+            found.push((start..end, value));
+        }
+    }
+    if found.len() != 1 { return Err("La condition LOD de Traffic Tool est absente ou ambiguë ; aucune modification effectuée.".into()); }
+    Ok(found.remove(0))
+}
+
+#[tauri::command]
+pub fn csp_traffic_lod_distance(ac_path: String) -> Result<u32, String> {
+    let _guard = TRAFFIC_TOOL_LOCK.lock().map_err(|e| format!("Verrouillage Traffic : {e}"))?;
+    let path = traffic_lod_path(Path::new(&ac_path))?;
+    let content = fs::read_to_string(&path).map_err(|e| format!("Lecture de {} : {e}", path.display()))?;
+    Ok(traffic_lod_value(&content)?.1)
+}
+
+#[tauri::command]
+pub fn csp_set_traffic_lod_distance(ac_path: String, expected: u32, distance: u32) -> Result<(), String> {
+    if !(10..=100).contains(&distance) || distance % 5 != 0 {
+        return Err("La distance LOD doit être comprise entre 10 et 100 mètres, par pas de 5.".into());
+    }
+    let _guard = TRAFFIC_TOOL_LOCK.lock().map_err(|e| format!("Verrouillage Traffic : {e}"))?;
+    let path = traffic_lod_path(Path::new(&ac_path))?;
+    let content = fs::read_to_string(&path).map_err(|e| format!("Lecture de {} : {e}", path.display()))?;
+    let (range, current) = traffic_lod_value(&content)?;
+    if current != expected { return Err("La distance LOD a changé hors de QARL ; actualise avant de réessayer.".into()); }
+    if current == distance { return Ok(()); }
+    let mut updated = content.clone();
+    updated.replace_range(range, &distance.to_string());
+    let parent = path.parent().ok_or("Dossier Traffic invalide.")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("Préparation de {} : {e}", path.display()))?;
+    temp.write_all(updated.as_bytes()).map_err(|e| format!("Préparation de {} : {e}", path.display()))?;
+    let permissions = fs::metadata(&path).map_err(|e| format!("Lecture de {} : {e}", path.display()))?.permissions();
+    temp.as_file().set_permissions(permissions).map_err(|e| format!("Permissions de {} : {e}", path.display()))?;
+    if fs::read_to_string(&path).map_err(|e| format!("Lecture de {} : {e}", path.display()))? != content {
+        return Err("TrafficCar.lua a changé pendant la modification ; aucune modification effectuée.".into());
+    }
+    temp.persist(&path).map_err(|e| format!("Enregistrement de {} : {}", path.display(), e.error))?;
+    Ok(())
+}
+
 fn copy_new_traffic_tool_contents(source: &Path, destination: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -579,6 +649,46 @@ pub fn write_csp_mode_setting(ac_path: String, documents_path: String, id: Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_lod_changes_only_the_full_model_threshold() {
+        let ac = tempfile::tempdir().unwrap();
+        let tool = ac.path().join("extension").join("lua").join("tools").join("csp-traffic-tool");
+        let simulation = tool.join("src").join("simulation");
+        fs::create_dir_all(&simulation).unwrap();
+        fs::write(tool.join("tool.lua"), "").unwrap();
+        fs::write(tool.join("manifest.ini"), "").unwrap();
+        let path = simulation.join("TrafficCar.lua");
+        let original = "function TrafficCar:updateLODs()\r\n  if self._distanceSquared < 80^2 ~= (self._fullLOD ~= nil) then\r\n  end\r\nend\r\nlocal delay = self._distanceSquared > 80^2\r\n";
+        fs::write(&path, original).unwrap();
+        let ac_path = ac.path().to_str().unwrap().to_string();
+        assert_eq!(csp_traffic_lod_distance(ac_path.clone()).unwrap(), 80);
+        csp_set_traffic_lod_distance(ac_path.clone(), 80, 30).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original.replacen("< 80^2", "< 30^2", 1));
+        assert_eq!(csp_traffic_lod_distance(ac_path.clone()).unwrap(), 30);
+        for value in [0, 9, 11, 101, 105] {
+            assert!(csp_set_traffic_lod_distance(ac_path.clone(), 30, value).is_err());
+        }
+        assert!(csp_set_traffic_lod_distance(ac_path.clone(), 80, 40).is_err());
+        assert_eq!(csp_traffic_lod_distance(ac_path.clone()).unwrap(), 30);
+        let mut current = 30;
+        for value in (10..=100).step_by(5) {
+            csp_set_traffic_lod_distance(ac_path.clone(), current, value).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original.replacen("< 80^2", &format!("< {value}^2"), 1));
+            current = value;
+        }
+        csp_set_traffic_lod_distance(ac_path, 100, 80).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn traffic_lod_refuses_unrecognized_or_ambiguous_code() {
+        let condition = "function TrafficCar:updateLODs()\n  if self._distanceSquared < 80^2 ~= (self._fullLOD ~= nil) then\n";
+        assert_eq!(traffic_lod_value(condition).unwrap().1, 80);
+        assert!(traffic_lod_value(&condition.replace("80^2", "80*80")).is_err());
+        assert!(traffic_lod_value(&format!("{condition}{condition}")).is_err());
+        assert!(traffic_lod_value(&format!("-- {condition}")).is_err());
+    }
 
     fn make_traffic_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());

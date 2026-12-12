@@ -491,6 +491,10 @@
       "traffic_data": "I modelli o il font di Traffic sembrano mancanti. Verifica i dati.",
       "traffic_basic": "Sono presenti modelli e font; questo controllo di base non verifica tutte le risorse o il circuito.",
       "traffic_car_manage": "Gestisci auto del traffico",
+      "traffic_lod": {
+        "label": "Distanza del modello dettagliato",
+        "hint": "Oltre questa distanza Traffic usa il modello lontano. Predefinito: 80 m. La modifica aggiorna TrafficCar.lua; un aggiornamento di Traffic Tool può ripristinare il valore. Ha effetto al prossimo avvio."
+      },
       "lists": {
         "title": "Liste auto Traffic",
         "initialize": "Attiva liste auto",

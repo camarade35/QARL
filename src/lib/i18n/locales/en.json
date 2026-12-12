@@ -491,6 +491,10 @@
       "traffic_data": "Traffic models or the font appear to be missing. Check the tool data.",
       "traffic_basic": "Models and the font are present; this basic check does not verify every resource or the track.",
       "traffic_car_manage": "Manage traffic cars",
+      "traffic_lod": {
+        "label": "Detailed model distance",
+        "hint": "Beyond this distance, Traffic uses the distant model. Default: 80 m. Changing this value updates TrafficCar.lua; a Traffic Tool update may reset it. Takes effect on the next launch."
+      },
       "lists": {
         "title": "Traffic car lists",
         "initialize": "Enable car lists",

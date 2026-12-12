@@ -491,6 +491,10 @@
       "traffic_data": "Parece que faltan modelos o la fuente de Traffic. Comprueba los datos.",
       "traffic_basic": "Hay modelos y fuente; esta comprobación básica no verifica todos los recursos ni el circuito.",
       "traffic_car_manage": "Gestionar coches de tráfico",
+      "traffic_lod": {
+        "label": "Distancia del modelo detallado",
+        "hint": "A partir de esta distancia, Traffic usa el modelo lejano. Predeterminado: 80 m. Cambiar este valor modifica TrafficCar.lua; una actualización de Traffic Tool puede restablecerlo. Se aplica en el próximo inicio."
+      },
       "lists": {
         "title": "Listas de coches de Traffic",
         "initialize": "Activar listas de coches",

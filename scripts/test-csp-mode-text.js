@@ -52,6 +52,7 @@ for (const language of languages) {
   for (const key of ['traffic_car_manage', 'traffic_car_choose', 'traffic_car_folder_info', 'traffic_car_open_folder', 'traffic_car_refresh', 'traffic_car_empty', 'traffic_car_remove', 'traffic_car_remove_label', 'traffic_car_remove_confirm']) {
     assert.ok(csp[key], `${language}: ${key}`);
   }
+  assert.ok(csp.traffic_lod.label && csp.traffic_lod.hint, `${language}: Traffic LOD setting`);
   assert.match(translate('session.csp.traffic_car_remove_confirm', { values: { car: 'Example', files: 'example.json' } }), /Example[\s\S]*example\.json/);
   assert.match(translate('session.csp.lists.remove_car_confirm', { values: { car: 'Example' } }), /Example/);
   assert.match(translate('session.csp.lists.delete_confirm', { values: { name: 'Example' } }), /Example/);
